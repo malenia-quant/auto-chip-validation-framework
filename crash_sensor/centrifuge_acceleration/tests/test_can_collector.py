@@ -62,13 +62,26 @@ def test_capture_error_when_unavailable():
 
 
 def test_collector_open_and_close_device():
+    from unittest.mock import patch
     collector = ZLGCanCollector()
-    is_open, msg_open = collector.open_device()
-    assert is_open is True
-    assert "USBCANFD-200U" in msg_open
+
+    # 1. 未连接硬件时，open_device 必须拒绝打开并返回 False
+    with patch.object(collector, "_probe_hardware", return_value=(False, "未检测到 USBCANFD-200U 硬件设备")):
+        is_open_fail, msg_fail = collector.open_device()
+        assert is_open_fail is False
+        assert collector.is_opened is False
+        assert "USBCANFD-200U" in msg_fail
+
+    # 2. 硬件连接正常时，open_device 返回 True，close_device 正常关闭
+    with patch.object(collector, "_probe_hardware", return_value=(True, "USBCANFD-200U 硬件连接成功，设备已就绪")):
+        is_open, msg_open = collector.open_device()
+        assert is_open is True
+        assert collector.is_opened is True
+        assert "USBCANFD-200U" in msg_open
 
     is_close, msg_close = collector.close_device()
     assert is_close is True
+    assert collector.is_opened is False
     assert "已成功关闭" in msg_close
 
 

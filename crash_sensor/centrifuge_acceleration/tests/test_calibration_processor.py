@@ -116,3 +116,118 @@ OTHER_REG    31 30  DATA: 16h0001
 
         # 验证无关寄存器保持不变
         assert "OTHER_REG    31 30  DATA: 16h0001" in updated_text
+
+    def test_calculate_calibration_registers_exact_spec(self):
+        """修复问题15(第3/7项): 验证 10-bit [-480,+480] -> 16-bit [0,65535](0对应32767) 映射、扣除零位漂移、3D=F1及全大写输出"""
+        processor = CalibrationProcessor(scale_factor=1.5, span_min=100.0, span_max=3600.0)
+
+        # 场景 1: 对应设计工程师示例 (0.6 LSB/g, ±160g = ±96 LSB -> ±240g = ±144 LSB)
+        # 144 / 961 * 65536 = 9820.17 -> min_foc = round(32767 - 9820.17) = 22947 = 0x59A3
+        # max_foc = round(32767 + 9820.17) = 42587 = 0xA65B, span_foc = 19640
+        # ratio = round(961 * 2^20 / (19640 + 1)) = 51305 = 0x0000C869
+        info = processor.calculate_calibration_registers(96.0, -96.0)
+        assert info["span"] == 288.0
+        assert info["min_foc_16bit"] == 22947
+        assert info["max_foc_16bit"] == 42587
+        assert info["adj_min_hex"] == "59A3"
+        assert info["adj_32_hex"] == "0000C869"
+        assert info["adj_maxh_hex"] == "0000"
+        assert info["adj_max_hex"] == "C869"
+        assert info["register_bytes"] == {
+            "5b": "59",
+            "5a": "A3",
+            "58": "C8",
+            "57": "69",
+            "55": "00",
+            "54": "00",
+            "3d": "F1",
+            "3a": "24",
+            "39": "0E",
+            "37": "00",
+            "36": "00",
+        }
+
+        txt = processor.format_register_config_text(info["register_bytes"])
+        assert txt == "5B 59\n5A A3\n58 C8\n57 69\n55 00\n54 00\n3D F1\n3A 24\n39 0E\n37 00\n36 00\n"
+        assert processor.parse_register_config_text(txt) == info["register_bytes"]
+        # 验证 1 位十六进制输入 (如 39 e) 自动补零并大写为 0E
+        assert processor.parse_register_config_text("3d f1\n3a 24\n39 e\n37 00\n36 00\n") == {
+            "3d": "F1", "3a": "24", "39": "0E", "37": "00", "36": "00"
+        }
+
+        # 场景 2 (修复问题15-第3项): 零位漂移误差扣除
+        # +160g 原始=98.0 (0g零位=-1.5) -> 净值=+99.5; -160g 原始=-100.0 (0g零位=-1.5) -> 净值=-98.5
+        info_z = processor.calculate_calibration_registers(98.0, -100.0, pos_zero_mean=-1.5, neg_zero_mean=-1.5)
+        assert abs(info_z["net_pos_160g"] - 99.5) < 1e-6
+        assert abs(info_z["net_neg_160g"] - (-98.5)) < 1e-6
+        # 与不扣零偏相比，扣零偏后 min_foc 反映的是真实的 -98.5*1.5 而不是 -100*1.5
+        info_no_z = processor.calculate_calibration_registers(98.0, -100.0)
+        assert info_z["min_foc_16bit"] != info_no_z["min_foc_16bit"]
+
+    def test_surgical_register_txt_patch_no_extra_changes(self):
+        """验证附件 1.txt 格式精准修改: 仅修改目标寄存器(如 5b 01 -> 5b 02, 3d 00 -> 3d F1)，写入值全部保持大写，绝不改动其他行"""
+        original = "5b 01\r\n5a 02\r\n5c 03\r\n58 00\r\n57 00\r\n55 3c\r\n54 10\r\n3d 00\r\n01 ff  # keep comment\r\n"
+        updated, cnt, changes = CalibrationProcessor.patch_register_txt_content(original, {"5b": "0a", "3d": "f1"})
+        assert cnt == 2
+        assert changes == ["5b 01 -> 5b 0A", "3d 00 -> 3d F1"]
+        expected = "5b 0A\r\n5a 02\r\n5c 03\r\n58 00\r\n57 00\r\n55 3c\r\n54 10\r\n3d F1\r\n01 ff  # keep comment\r\n"
+        assert updated == expected
+
+    def test_batch_patch_register_files_both_modes(self, tmp_path):
+        """验证文件夹/批量选择 TXT 精准修改：支持统一规则修改与按芯片配置目录+附加寄存器(3D F1等)合并修改，全部大写"""
+        src_dir = tmp_path / "src_txts"
+        src_dir.mkdir()
+        f1 = src_dir / "000300020001.txt"
+        f2 = src_dir / "000300020002.txt"
+        base_content = "00 aa\n5b 00\n5a 00\n5c 03\n58 00\n57 00\n55 3c\n54 10\n3d 00\nff 99\n"
+        f1.write_text(base_content, encoding="utf-8")
+        f2.write_text(base_content, encoding="utf-8")
+
+        # 1. 统一规则模式: 改 3d 00 -> 3d F1 (保持大写)
+        out1 = tmp_path / "out_global"
+        res_g = CalibrationProcessor.batch_patch_register_files(
+            target_txt_files=[str(f1), str(f2)],
+            global_updates={"3d": "f1"},
+            output_dir=str(out1),
+            in_place=False,
+        )
+        assert res_g["modified_files"] == 2
+        assert res_g["total_replacements"] == 2
+        assert (out1 / "000300020001-after-calibration.txt").read_text(encoding="utf-8") == base_content.replace("3d 00", "3d F1")
+        assert f1.read_text(encoding="utf-8") == base_content
+
+        # 2. 按芯片标定配置目录自动匹配 + 附加统一寄存器 (不止 6 处: 6 处标度因数 + 3D F1 + 5C 09)
+        cfg_dir = tmp_path / "Calibration_Registers"
+        cfg_dir.mkdir()
+        (cfg_dir / "000300020001-calibration-data.txt").write_text(
+            "5B 59\n5A A3\n58 C8\n57 69\n55 00\n54 00\n", encoding="utf-8"
+        )
+        out2 = tmp_path / "out_per_chip"
+        res_c = CalibrationProcessor.batch_patch_register_files(
+            target_txt_files=[str(f1), str(f2)],
+            global_updates={"3d": "F1", "5c": "09"},
+            per_chip_config_dir=str(cfg_dir),
+            output_dir=str(out2),
+            in_place=False,
+        )
+        assert res_c["modified_files"] == 1
+        assert res_c["skipped_files"] == 1
+        assert res_c["total_replacements"] == 8
+        patched_1 = (out2 / "000300020001-after-calibration.txt").read_text(encoding="utf-8")
+        assert patched_1 == "00 aa\n5b 59\n5a A3\n5c 09\n58 C8\n57 69\n55 00\n54 00\n3d F1\nff 99\n"
+
+        # 3. 标定配置目录为空目录 (无任何已有标定配置文件) -> 回退仅按配置框内的 global_updates 修改全部器件
+        empty_cfg_dir = tmp_path / "Empty_Cal_Dir"
+        empty_cfg_dir.mkdir()
+        out3 = tmp_path / "out_empty_dir_fallback"
+        res_empty = CalibrationProcessor.batch_patch_register_files(
+            target_txt_files=[str(f1), str(f2)],
+            global_updates={"3d": "F1", "3a": "24"},
+            per_chip_config_dir=str(empty_cfg_dir),
+            output_dir=str(out3),
+            in_place=False,
+        )
+        assert res_empty["modified_files"] == 2
+        assert res_empty["skipped_files"] == 0
+        assert res_empty["total_replacements"] == 2
+

@@ -21,3 +21,8 @@ logs/
 # IDE files
 .vscode/
 .idea/
+
+# Local private / excluded directories (do not push to GitHub)
+hongwai/
+crash_sensor/竞聘/
+

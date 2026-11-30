@@ -31,6 +31,7 @@ class ZLGCanCollector:
         self.stop_event = threading.Event()
         self.current_proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
+        self.is_opened: bool = False
 
     @classmethod
     def _find_zlgcan_dir(cls) -> str:
@@ -110,18 +111,104 @@ class ZLGCanCollector:
         """关闭 CAN 盒设备并释放句柄"""
         try:
             self.cleanup()
+            self.is_opened = False
             return True, "CAN 盒设备已成功关闭，USB 通道已彻底释放"
         except Exception as e:
+            self.is_opened = False
             return False, f"关闭 CAN 盒时发生异常: {e}"
 
+    def _probe_hardware(self, timeout_sec: float = 6.0) -> Tuple[bool, str]:
+        """
+        在独立短生命周期子进程中调用 ZLG DLL 真实探测 USBCANFD-200U 硬件是否已物理连接且可用，
+        探测完成后立即 CloseDevice 释放句柄，确保后续实时采集子进程可独占打开设备。
+        """
+        zlgcan_real_dir = os.path.join(self.zlgcan_dir, "zlgcan_python_251211")
+        zlgcan_dll = os.path.join(zlgcan_real_dir, "zlgcan.dll")
+        if not os.path.isdir(zlgcan_real_dir) or not os.path.isfile(zlgcan_dll):
+            return False, f"未找到 ZLG 核心驱动库 zlgcan.dll: {zlgcan_real_dir}"
+
+        probe_code = (
+            "import os, sys\n"
+            f"d = {zlgcan_real_dir!r}\n"
+            "k = os.path.join(d, 'kerneldlls')\n"
+            "sys.path.insert(0, d)\n"
+            "if hasattr(os, 'add_dll_directory'):\n"
+            "    os.add_dll_directory(d)\n"
+            "    if os.path.isdir(k): os.add_dll_directory(k)\n"
+            "os.environ['PATH'] = d + os.pathsep + k + os.pathsep + os.environ.get('PATH', '')\n"
+            "os.chdir(d)\n"
+            "from zlgcan import ZCAN, ZCAN_USBCANFD_200U, INVALID_DEVICE_HANDLE, ZCAN_STATUS_ONLINE\n"
+            "z = ZCAN()\n"
+            "h = z.OpenDevice(ZCAN_USBCANFD_200U, 0, 0)\n"
+            "if not h or h == INVALID_DEVICE_HANDLE:\n"
+            "    print('PROBE_FAIL:未检测到 USBCANFD-200U 硬件设备 (OpenDevice 返回无效句柄)，请检查 USB 连接或确认未被其他上位机占用')\n"
+            "    sys.exit(2)\n"
+            "try:\n"
+            "    info = z.GetDeviceInf(h)\n"
+            "    online = z.DeviceOnLine(h)\n"
+            "    if info is None:\n"
+            "        print('PROBE_FAIL:USBCANFD-200U 设备未响应或未正确连接 (GetDeviceInf 失败)')\n"
+            "        sys.exit(3)\n"
+            "    if online is not None and online != ZCAN_STATUS_ONLINE and online == 0:\n"
+            "        print('PROBE_FAIL:USBCANFD-200U 设备离线 (DeviceOnLine=0)')\n"
+            "        sys.exit(4)\n"
+            "    fw = getattr(info, 'fw_version', 'unknown')\n"
+            "    chn = getattr(info, 'can_num', 2)\n"
+            "    print(f'PROBE_OK:fw={fw},can_num={chn}')\n"
+            "finally:\n"
+            "    z.CloseDevice(h)\n"
+        )
+
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+
+        try:
+            res = subprocess.run(
+                [self.python_exe, "-c", probe_code],
+                cwd=self.zlgcan_dir,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout_sec,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "USBCANFD-200U 硬件连接探测超时！设备可能被 ZCanPro 等其他软件占用或 USB 通信异常。"
+        except Exception as e:
+            return False, f"执行 USBCANFD-200U 硬件探测失败: {e}"
+
+        def _dec(b: bytes) -> str:
+            for enc in ("utf-8", "gb18030", "gbk", "cp936"):
+                try:
+                    return b.decode(enc)
+                except UnicodeDecodeError:
+                    continue
+            return b.decode("utf-8", errors="replace")
+
+        out_text = _dec(res.stdout).strip()
+        err_text = _dec(res.stderr).strip()
+
+        if res.returncode == 0 and "PROBE_OK:" in out_text:
+            detail = out_text.split("PROBE_OK:", 1)[1].splitlines()[0].strip()
+            return True, f"USBCANFD-200U 硬件连接成功 ({detail})，设备已就绪"
+
+        if "PROBE_FAIL:" in out_text:
+            reason = out_text.split("PROBE_FAIL:", 1)[1].splitlines()[0].strip()
+            return False, reason
+
+        detail_msg = out_text or err_text or f"退出码 {res.returncode}"
+        return False, f"无法打开 USBCANFD-200U 硬件设备: {detail_msg}"
+
     def open_device(self) -> Tuple[bool, str]:
-        """探测并测试打开 CAN 盒设备"""
+        """探测并真实校验 USBCANFD-200U CAN 盒硬件连接"""
         is_ok, msg = self.is_available()
         if not is_ok:
+            self.is_opened = False
             return False, msg
         # 确保之前没有残留占用
         self.cleanup()
-        return True, "USBCANFD-200U 设备检测就绪，可随时开启采集"
+        hw_ok, hw_msg = self._probe_hardware()
+        self.is_opened = hw_ok
+        return hw_ok, hw_msg
 
     def get_latest_csv(self, after_timestamp: Optional[float] = None) -> Optional[str]:
         """

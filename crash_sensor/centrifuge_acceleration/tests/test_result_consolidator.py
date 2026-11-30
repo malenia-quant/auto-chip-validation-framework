@@ -363,3 +363,248 @@ class TestResultConsolidatorAndMerger:
         assert all("20260911_110000" in f for f in files2)
         assert not any("20260911_100000" in f for f in files2)
 
+    def test_pair_dual_axis_and_export_process_artifacts(self, tmp_path):
+        """验证双轴智能合流配对 (含跨槽位器件码合流与无 0x1XX 帧兼容) 及完整合并过程文件产出"""
+        import numpy as np
+        from processor.centrifuge_processor import CentrifugeProcessor
+
+        consolidator = ResultConsolidator(base_output_dir=str(tmp_path))
+        cent_proc = CentrifugeProcessor(steady_points_max=0)
+
+        def make_4step(sign: float):
+            pts = [0.0] * 40
+            for v in [25.0, 50.0, 75.0, 100.0]:
+                pts.extend(np.linspace(pts[-1], sign * v, 10).tolist())
+                pts.extend([sign * v] * 60)
+            pts.extend(np.linspace(sign * 100.0, 0.0, 30).tolist())
+            pts.extend([0.0] * 30)
+            return pts
+
+        # 场景 1: Slot 0 芯片 00030020001 在 Axis2 移动到了 Slot 1 (跨槽位合流)
+        # 场景 2: Slot 12 无 0x1XX ID 帧但有 0x25C 动态波形 (不能被静默丢弃)
+        ax1_slots = {
+            0: {"is_valid": True, "device_code_11": "00030020001", "uid_32": "UID1", "status_msg": "正常"},
+        }
+        ax2_slots = {
+            1: {"is_valid": True, "device_code_11": "00030020001", "uid_32": "UID1", "status_msg": "正常"},
+        }
+        series1 = {0: make_4step(-1.0), 12: make_4step(+1.0)}
+        series2 = {1: make_4step(+1.0), 12: make_4step(-1.0)}
+
+        paired = consolidator.pair_dual_axis_slots(ax1_slots, ax2_slots, series1, series2, lot_id="LOT1")
+        assert len(paired) == 2
+
+        rec_chip1 = next(r for r in paired if r["device_code_11"] == "00030020001")
+        assert rec_chip1["slot_index"] == 0
+        assert rec_chip1["axis2_slot_index"] == 1
+        assert len(rec_chip1["series_axis1"]) > 0 and len(rec_chip1["series_axis2"]) > 0
+
+        rec_ch12 = next(r for r in paired if r["slot_index"] == 12)
+        assert rec_ch12["missing_id_frame"] is True
+        assert rec_ch12["device_code_11"] == "CH_B3S1"
+
+        # 导出双轴合流过程文件与过程图
+        lot_dir = os.path.join(str(tmp_path), "LOT1")
+        artifacts = consolidator.export_dual_axis_process_artifacts(
+            lot_dir=lot_dir,
+            timestamp="20261124_103000",
+            lot_id="LOT1",
+            paired_records=paired,
+            cent_processor=cent_proc,
+            centrifuge_id="Centrifuge1",
+            fixed_step_g=40.0,
+            generate_plots=True,
+        )
+
+        assert os.path.exists(artifacts["merged_raw_csv"])
+        assert os.path.exists(artifacts["merged_staircase_csv"])
+        assert os.path.exists(artifacts["dual_axis_summary_csv"])
+        assert artifacts["overview_png"] and os.path.exists(artifacts["overview_png"])
+        assert len(artifacts["plot_files"]) >= 5  # 2 chips x (waveform+staircase+fitting) + overview
+
+        df_raw = pd.read_csv(artifacts["merged_raw_csv"])
+        assert "Point_Index" in df_raw.columns
+        assert len(df_raw) == len(series1[0]) + len(series2[1])
+
+        df_sum = pd.read_csv(artifacts["dual_axis_summary_csv"])
+        assert len(df_sum) == 2
+        assert int(df_sum.iloc[0]["Axis1_台阶数"]) == 4
+        assert int(df_sum.iloc[0]["Axis2_台阶数"]) == 4
+
+    def test_export_per_chip_register_configs(self, tmp_path):
+        """验证每颗标定通过的芯片单独生成大写 6 字节标度因数 + 3D F1 寄存器配置 TXT 及汇总 CSV (16-bit FOC 公式)"""
+        cal_proc = CalibrationProcessor(scale_factor=1.5, span_min=100.0, span_max=3600.0)
+        consolidator = ResultConsolidator(base_output_dir=str(tmp_path))
+
+        devices = [
+            {
+                "device_code_11": "000035810005",
+                "uid_32": "UID001",
+                "board_id": 3,
+                "sensor_id": 1,
+                "fixture_type": "P",
+                "is_valid": True,
+                "Axis1_Mean": 96.0,
+                "Axis2_Mean": -96.0,
+                "Axis1_Zero": 0.0,
+                "Axis2_Zero": 0.0,
+            },
+        ]
+        normal, _, _ = consolidator.classify_devices(devices, calibration_processor=cal_proc)
+        assert len(normal) == 1
+        assert normal[0]["Reg_5b"] == "59"
+        assert normal[0]["Reg_5a"] == "A3"
+        assert normal[0]["Reg_58"] == "C8"
+        assert normal[0]["Reg_57"] == "69"
+        assert normal[0]["Reg_55"] == "00"
+        assert normal[0]["Reg_54"] == "00"
+        assert normal[0]["Reg_3d"] == "F1"
+
+        lot_dir = os.path.join(str(tmp_path), "LOT1")
+        reg_art = consolidator.export_per_chip_register_configs(
+            lot_dir=lot_dir,
+            timestamp="20261124_110000",
+            lot_id="LOT1",
+            normal_list=normal,
+            calibration_processor=cal_proc,
+        )
+        assert len(reg_art["chip_files"]) == 1
+        assert os.path.basename(reg_art["chip_files"][0]) == "000035810005-calibration-data.txt"
+        assert os.path.exists(reg_art["chip_files"][0])
+        assert os.path.exists(reg_art["summary_csv"])
+        txt_content = open(reg_art["chip_files"][0], "r", encoding="utf-8").read()
+        assert txt_content == "5B 59\n5A A3\n58 C8\n57 69\n55 00\n54 00\n3D F1\n3A 24\n39 0E\n37 00\n36 00\n"
+        # 验证汇总 CSV 中 000035810005 带 \t 防 Excel 吞高位 0 保护
+        raw_csv = open(reg_art["summary_csv"], "r", encoding="utf-8-sig").read()
+        assert "\t000035810005" in raw_csv
+
+    def test_export_axis_idcheck_only(self, tmp_path):
+        """修改16-第2项: 独立 ID Check 仅导出 IdCheck 文件，有器件则 Valid，空载则 Empty，不生成 ProcessedData1"""
+        consolidator = ResultConsolidator(base_output_dir=str(tmp_path))
+        lot_dir = os.path.join(str(tmp_path), "LOT_ID")
+        parsed_slots = {
+            0: {"is_valid": True, "device_code_11": "000035810005", "芯片器件码": "000035810005", "uid_32": "UID005"},
+            1: {"is_valid": False, "status_msg": "空载通道 (无器件)"},
+            2: {"is_valid": False, "status_msg": "CRC校验失败"},
+        }
+        id_csv = consolidator.export_axis_idcheck_only(
+            lot_dir=lot_dir,
+            timestamp="20261127_090000",
+            axis="Axis1",
+            parsed_slots=parsed_slots,
+            centrifuge_id="Centrifuge1",
+        )
+        assert os.path.exists(id_csv)
+        df = pd.read_csv(id_csv, dtype=str)
+        assert len(df) == 24
+        assert df.loc[df["工位"] == "0", "状态"].iloc[0] == "Valid"
+        assert df.loc[df["工位"] == "1", "状态"].iloc[0] == "Empty"
+        assert "Error" in df.loc[df["工位"] == "2", "状态"].iloc[0]
+        # 确认未生成 ProcessedData1 文件
+        assert not any("ProcessedData1" in fn for fn in os.listdir(lot_dir))
+
+    def test_pair_processed_data2_files_with_manual_edits(self, tmp_path):
+        """修复问题13: 双轴合流支持直接读取人工修改后的 ProcessedData2_Axis1 和 ProcessedData2_Axis2 并正确分流/生成寄存器"""
+        cal_proc = CalibrationProcessor(scale_factor=1.5, span_min=200.0, span_max=3600.0)
+        consolidator = ResultConsolidator(base_output_dir=str(tmp_path))
+
+        # 构造 ProcessedData2_Axis1 与 ProcessedData2_Axis2 (模拟单轴解析落盘后人工在 Excel 中修改)
+        # 芯片1 (B3-S1, P区): 人工修正峰值均值 (+105.0 / -105.0)，原 Fail 被人工改回 Passed
+        # 芯片2 (B3-S2, P区): 人工将 Axis2 标为 Fail (触发进入 Abnormal 清单)
+        # 芯片3 (B3-S3, P区): 缺失 Axis2 行 (触发进入 Rework 清单)
+        p2_a1_path = tmp_path / "CrashSensor_Centrifuge1_ProcessedData2_Axis1_20261125_100000.csv"
+        p2_a2_path = tmp_path / "CrashSensor_Centrifuge1_ProcessedData2_Axis2_20261125_100500.csv"
+
+        df_a1 = pd.DataFrame([
+            {
+                "工位": 12, "板号": 3, "通道": 1, "工装类别": "P",
+                # 模拟 Excel 吞掉前导零 (000035810005 -> 35810005)，系统必须自动补回 12 位 000035810005
+                "芯片编号_HEX": "35810005", "完整32位Hex_UID": "UID_001",
+                "点数": 110000, "识别台阶数": 3,
+                "零位均值_LSB": 0.2, "峰值平台均值_LSB": 105.0,
+                "各台阶均值_LSB": "26.0 | 52.5 | 78.8 | 105.0",
+                "忽略错误码点数": 0, "有效最大跳变_LSB": 2.0,
+                # 模拟人工将 Fail 改为 Pass 但未清空旧异常原因 -> 检测到 pass 即可正常输出标定文件
+                "状态": "Pass", "异常原因": "中段异常骤降(75.0 -> 0.0 LSB)",
+            },
+            {
+                "工位": 13, "板号": 3, "通道": 2, "工装类别": "P",
+                "芯片编号_HEX": "00003581000B", "完整32位Hex_UID": "UID_002",
+                "点数": 110000, "识别台阶数": 4,
+                "零位均值_LSB": 0.1, "峰值平台均值_LSB": 96.0,
+                "各台阶均值_LSB": "24.0 | 48.0 | 72.0 | 96.0",
+                "忽略错误码点数": 0, "有效最大跳变_LSB": 2.0,
+                "状态": "Passed", "异常原因": "",
+            },
+            {
+                "工位": 14, "板号": 3, "通道": 3, "工装类别": "P",
+                "芯片编号_HEX": "00003581000C", "完整32位Hex_UID": "UID_003",
+                "点数": 110000, "识别台阶数": 4,
+                "零位均值_LSB": 0.0, "峰值平台均值_LSB": 98.0,
+                "各台阶均值_LSB": "24.5 | 49.0 | 73.5 | 98.0",
+                "忽略错误码点数": 0, "有效最大跳变_LSB": 2.0,
+                "状态": "Passed", "异常原因": "",
+            },
+        ])
+        df_a2 = pd.DataFrame([
+            {
+                "工位": 12, "板号": 3, "通道": 1, "工装类别": "P",
+                "芯片编号_HEX": "35810005", "完整32位Hex_UID": "UID_001",
+                "点数": 110000, "识别台阶数": 4,
+                "零位均值_LSB": -0.1, "峰值平台均值_LSB": -105.0,
+                "各台阶均值_LSB": "-26.0 | -52.5 | -78.8 | -105.0",
+                "忽略错误码点数": 0, "有效最大跳变_LSB": 2.0,
+                "状态": "pass", "异常原因": "",
+            },
+            {
+                "工位": 13, "板号": 3, "通道": 2, "工装类别": "P",
+                "芯片编号_HEX": "00003581000B", "完整32位Hex_UID": "UID_002",
+                "点数": 110000, "识别台阶数": 3,
+                "零位均值_LSB": 0.0, "峰值平台均值_LSB": -72.0,
+                "各台阶均值_LSB": "-24.0 | -48.0 | -72.0",
+                "忽略错误码点数": 0, "有效最大跳变_LSB": 2.0,
+                "状态": "Fail", "异常原因": "中段异常骤降(75.0 -> 0.0 LSB)",
+            },
+        ])
+        df_a1.to_csv(p2_a1_path, index=False, encoding="utf-8-sig")
+        # 模拟中文 Windows Excel 手动修改保存后的 GBK / GB18030 编码 CSV
+        df_a2.to_csv(p2_a2_path, index=False, encoding="gbk")
+
+        assert consolidator.is_processed_data2_csv(str(p2_a1_path)) is True
+        assert consolidator.is_processed_data2_csv(str(p2_a2_path)) is True
+
+        paired, summary_rows = consolidator.pair_processed_data2_files(str(p2_a1_path), str(p2_a2_path), lot_id="LOT13")
+        assert len(paired) == 3
+        assert len(summary_rows) == 3
+
+        normal, rework, abnormal = consolidator.classify_devices(paired, calibration_processor=cal_proc)
+        assert len(normal) == 1
+        assert normal[0]["芯片编号_HEX"] == "000035810005"
+        assert abs(float(normal[0]["Axis1_均值"]) - 105.0) < 0.01
+        assert abs(float(normal[0]["Axis2_均值"]) - (-105.0)) < 0.01
+
+        assert len(rework) == 1
+        assert rework[0]["芯片编号_HEX"] == "00003581000C"
+        assert rework[0]["缺失轴向"] == "Axis2"
+
+        # Fail 芯片归类为“单轴数据未Pass”，严禁反复报“通信或链路异常 - 中段异常骤降”
+        assert len(abnormal) == 1
+        assert abnormal[0]["芯片编号_HEX"] == "00003581000B"
+        assert abnormal[0]["异常类型"] == "单轴数据未Pass"
+        assert "中段异常骤降" not in abnormal[0]["原始错误信息"]
+
+        # 验证基于人工修正后的 ProcessedData2 正常输出 12 位补零规范命名的独立寄存器 TXT
+        reg_art = consolidator.export_per_chip_register_configs(
+            lot_dir=str(tmp_path / "LOT13"),
+            timestamp="20261125_101000",
+            lot_id="LOT13",
+            normal_list=normal,
+            calibration_processor=cal_proc,
+        )
+        assert len(reg_art["chip_files"]) == 1
+        assert os.path.basename(reg_art["chip_files"][0]) == "000035810005-calibration-data.txt"
+        assert os.path.exists(reg_art["chip_files"][0])
+
+
+
+

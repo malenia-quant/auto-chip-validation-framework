@@ -25,7 +25,7 @@ class CentrifugeCANParser(CG904DataParser):
     SENSORS_PER_BOARD = 6
     TOTAL_CHANNELS = 24
     GROUPS_4IN1_COUNT = 6
-    NG_PLACEHOLDER = "00000000000"
+    NG_PLACEHOLDER = "000000000000"
 
     def __init__(self, input_file: Optional[str] = None, output_file: Optional[str] = None):
         super().__init__(input_file=input_file or "", output_file=output_file or "")
@@ -66,57 +66,55 @@ class CentrifugeCANParser(CG904DataParser):
         return list(range(start, start + 4))
 
     @staticmethod
-    def format_11digit_device_code(
+    def format_12digit_device_code(
         cfg27_val: int,
         cfg28_val: int,
         cfg29_val: int,
         field_order: str = "29_28_27"
     ) -> str:
         """
-        按照器件码规范生成严格 11 位 Hex 编码，严密对接下位机烧录格式。
-        支持两种物理拼接规则:
-        1. '29_28_27' (产线标准，与示例 00030020001 严格一致):
-           - CFG29 (4位 Hex): 备用高位与上位机编号
-           - CFG28 (4位 Hex): 生产日期压缩码 (美式周规则)
-           - CFG27 (3位 Hex): 芯片编号低12位
-           - 拼接: 4 + 4 + 3 = 11 位 Hex
-        2. '27_28_29' (文档名义第一部分/第二部分/第三部分顺序):
-           - CFG27 (4位 Hex): 芯片编号完整16位
-           - CFG28 (4位 Hex): 生产日期压缩码
-           - CFG29 (3位 Hex): 备用与上位机代号低12位
-           - 拼接: 4 + 4 + 3 = 11 位 Hex
+        严格依照文档《第一次修调烧录后的输出的文件命名规则》生成完整 12 位十六进制器件码:
+        CFG29<15:0>(4位Hex) + CFG28<15:0>(4位Hex) + CFG27<15:0>(4位Hex) = 12 位大写 Hex (48-bit)。
+        示例: CFG29=0x0003, CFG28=0x0002, CFG27=0x0001 -> '000300020001'
+        实测示例: CFG29=0x0000, CFG28=0x3581, CFG27=0x0005 -> '000035810005'
         """
         part_date_4 = f"{cfg28_val & 0xFFFF:04X}"
+        part_sn_4 = f"{cfg27_val & 0xFFFF:04X}"
+        part_host_4 = f"{cfg29_val & 0xFFFF:04X}"
 
         if field_order == "27_28_29":
-            part_sn_4 = f"{cfg27_val & 0xFFFF:04X}"
-            part_host_3 = f"{cfg29_val & 0x0FFF:03X}"
-            return f"{part_sn_4}{part_date_4}{part_host_3}"
-        else:
-            # 默认 '29_28_27' 对齐 00030020001 产线标准
-            part_host_4 = f"{cfg29_val & 0xFFFF:04X}"
-            part_sn_3 = f"{cfg27_val & 0x0FFF:03X}"
-            return f"{part_host_4}{part_date_4}{part_sn_3}"
+            return f"{part_sn_4}{part_date_4}{part_host_4}"
+        return f"{part_host_4}{part_date_4}{part_sn_4}"
+
+    @classmethod
+    def format_11digit_device_code(
+        cls,
+        cfg27_val: int,
+        cfg28_val: int,
+        cfg29_val: int,
+        field_order: str = "29_28_27"
+    ) -> str:
+        """向后兼容别名：统一输出文档规范的完整 12 位 Hex 器件码 (不再截断 CFG27 高位)"""
+        return cls.format_12digit_device_code(cfg27_val, cfg28_val, cfg29_val, field_order=field_order)
 
     def extract_device_code_from_registers(self, reg_map: dict, field_order: str = "29_28_27") -> str:
-        """从解析出的 16 个寄存器中提取并组装严格 11 位 Hex 器件码"""
+        """从解析出的 16 个寄存器中提取并组装严格 12 位 Hex 器件码 (CFG29+CFG28+CFG27)"""
         cfg27_val = (reg_map["2E"] << 8) | reg_map["2D"]
         cfg28_val = (reg_map["2B"] << 8) | reg_map["2A"]
         cfg29_val = (reg_map["28"] << 8) | reg_map["27"]
-        return self.format_11digit_device_code(cfg27_val, cfg28_val, cfg29_val, field_order=field_order)
+        return self.format_12digit_device_code(cfg27_val, cfg28_val, cfg29_val, field_order=field_order)
 
     def build_4in1_filename(self, chip_codes: List[Optional[str]]) -> str:
         """
         4-in-1 芯片合并命名器:
-        传入 4 个槽位的器件编号（不足4个、NG、空载则补 00000000000）
-        输出: {chip1}-{chip2}-{chip3}-{chip4}-LOG.txt
+        传入 4 个槽位的 12 位器件编号（不足4个、NG、空载则补 000000000000）
+        输出: {chip1}-{chip2}-{chip3}-{chip4}-LOG.txt (例: 000300020001-000300020002-000300020003-000300020004-LOG.txt)
         """
         slots = []
         for i in range(4):
             code = chip_codes[i] if i < len(chip_codes) and chip_codes[i] else self.NG_PLACEHOLDER
-            # 确保每个编号清洗为合规的 11 位大写字符串
             code_str = str(code).strip().upper()
-            if len(code_str) != 11 or code_str == "-" or not re.match(r"^[0-9A-F]{11}$", code_str):
+            if len(code_str) != 12 or code_str == "-" or not re.match(r"^[0-9A-F]{12}$", code_str):
                 code_str = self.NG_PLACEHOLDER
             slots.append(code_str)
         return f"{'-'.join(slots)}-LOG.txt"
@@ -161,10 +159,17 @@ class CentrifugeCANParser(CG904DataParser):
 
         with open(csv_file, mode="r", encoding="utf-8-sig") as infile:
             reader = csv.DictReader(infile)
-            for row_idx, row in enumerate(reader, start=1):
+            for row_idx, raw_row in enumerate(reader, start=1):
+                row = {(k.strip() if isinstance(k, str) else k): v for k, v in raw_row.items()}
                 # 兼容多种常见的 CAN 报文 CSV 列名命名 (如 ZLG zcanpro 生成的 ID/Data_Hex 或产线格式 MAKE_CAN_ID(HEX)/DATA(HEX))
-                can_id_raw = (row.get("MAKE_CAN_ID(HEX)") or row.get("ID") or row.get("can_id") or row.get("CAN_ID") or "").strip()
-                data_raw = (row.get("DATA(HEX)") or row.get("Data_Hex") or row.get("Data") or row.get("DATA") or "").strip()
+                can_id_raw = (
+                    row.get("MAKE_CAN_ID(HEX)") or row.get("ID") or row.get("can_id")
+                    or row.get("CAN_ID") or row.get("帧ID") or ""
+                ).strip()
+                data_raw = (
+                    row.get("DATA(HEX)") or row.get("Data_Hex") or row.get("Data")
+                    or row.get("DATA") or row.get("数据(HEX)") or row.get("数据") or ""
+                ).strip()
                 if not can_id_raw or not data_raw:
                     continue
 
@@ -271,19 +276,26 @@ class CentrifugeCANParser(CG904DataParser):
 
         with open(csv_file, mode="r", encoding="utf-8-sig") as infile:
             reader = csv.DictReader(infile)
-            fieldnames = reader.fieldnames or []
+            fieldnames = [c.strip() for c in (reader.fieldnames or []) if isinstance(c, str)]
 
-            # 形式 A: 包含 CAN ID 与 DATA 载荷的时序流 (兼容 MAKE_CAN_ID(HEX) / ID 以及 DATA(HEX) / Data_Hex)
-            has_can_id_col = any(c in fieldnames for c in ["MAKE_CAN_ID(HEX)", "ID", "can_id", "CAN_ID"])
-            has_data_col = any(c in fieldnames for c in ["DATA(HEX)", "Data_Hex", "Data", "DATA"])
+            # 形式 A: 包含 CAN ID 与 DATA 载荷的时序流 (兼容 MAKE_CAN_ID(HEX) / ID / 帧ID 以及 DATA(HEX) / Data_Hex / 数据)
+            has_can_id_col = any(c in fieldnames for c in ["MAKE_CAN_ID(HEX)", "ID", "can_id", "CAN_ID", "帧ID"])
+            has_data_col = any(c in fieldnames for c in ["DATA(HEX)", "Data_Hex", "Data", "DATA", "数据(HEX)", "数据"])
 
             if has_can_id_col and has_data_col:
                 has_25x = False
                 temp_1xx_series: Dict[int, List[float]] = {s: [] for s in range(self.TOTAL_CHANNELS)}
 
-                for row in reader:
-                    can_id_raw = (row.get("MAKE_CAN_ID(HEX)") or row.get("ID") or row.get("can_id") or row.get("CAN_ID") or "").strip()
-                    data_raw = (row.get("DATA(HEX)") or row.get("Data_Hex") or row.get("Data") or row.get("DATA") or "").strip()
+                for raw_row in reader:
+                    row = {(k.strip() if isinstance(k, str) else k): v for k, v in raw_row.items()}
+                    can_id_raw = (
+                        row.get("MAKE_CAN_ID(HEX)") or row.get("ID") or row.get("can_id")
+                        or row.get("CAN_ID") or row.get("帧ID") or ""
+                    ).strip()
+                    data_raw = (
+                        row.get("DATA(HEX)") or row.get("Data_Hex") or row.get("Data")
+                        or row.get("DATA") or row.get("数据(HEX)") or row.get("数据") or ""
+                    ).strip()
                     if not can_id_raw or not data_raw:
                         continue
                     try:
@@ -305,8 +317,8 @@ class CentrifugeCANParser(CG904DataParser):
                             if l_idx < len(tokens):
                                 th = tokens[h_idx].lower()
                                 tl = tokens[l_idx].lower()
-                                # 检查空载或异常状态 (如 01 f0 或 01 00)
-                                if (th, tl) in [("01", "f0"), ("01", "00"), ("00", "00")]:
+                                # 仅跳过空载/无效填充码 (01 f0 = 496 空载, ff ff 无效)，严禁误删 00 00 (0g基线) 与 01 00 (+256 LSB)
+                                if (th, tl) in [("01", "f0"), ("ff", "ff")]:
                                     continue
                                 try:
                                     raw_code = (int(tokens[h_idx], 16) << 8) | int(tokens[l_idx], 16)

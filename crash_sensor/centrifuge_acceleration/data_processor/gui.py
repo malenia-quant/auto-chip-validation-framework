@@ -13,6 +13,7 @@ Author: mozial
 """
 
 import os
+import re
 import sys
 import threading
 import queue
@@ -76,17 +77,23 @@ I18N = {
         "step_success": "已完成",
         "step_failed": "异常",
         "c1_step1_btn": "① Axis1 采集",
+        "c1_idcheck_a1": "Axis1 ID Check (仅检器件ID)",
         "c1_step2": "② Axis1 数据解析",
         "c1_step3_btn": "③ Axis2 采集",
+        "c1_idcheck_a2": "Axis2 ID Check (仅检器件ID)",
         "c1_step4": "④ Axis2 数据解析",
         "c1_step5": "⑤ 双轴合流标定",
         "c1_rw_step1_lbl": "待复测清单 (CSV):",
         "c1_rw_step2_btn": "② 补测 CAN 采集",
         "c1_rw_step3": "③ 执行补测缝合",
-        "c2_step1_btn": "① Axis1 验证采集",
-        "c2_step2_btn": "② Axis2 验证采集",
-        "c2_step3": "③ 执行验证处理",
-        "c2_step4": "④ 导出整合报表",
+        "c2_step1_btn": "① Axis1 验证采集 (160g)",
+        "c2_idcheck_a1": "Axis1 ID Check (仅检器件ID)",
+        "c2_single_a1": "② Axis1 一次测试数据处理 (160g)",
+        "c2_step2_btn": "③ Axis2 验证采集 (160g)",
+        "c2_idcheck_a2": "Axis2 ID Check (仅检器件ID)",
+        "c2_single_a2": "④ Axis2 一次测试数据处理 (160g)",
+        "c2_step3": "⑤ 执行双轴验证处理 (160g)",
+        "c2_step4": "⑥ 导出整合报表",
         "c2_rw_step1_lbl": "C2 待复测清单 (CSV):",
         "c2_rw_step2_btn": "② 补测 CAN 采集",
         "c2_rw_step3": "③ 执行补测缝合",
@@ -145,16 +152,22 @@ I18N = {
         "step_success": "Passed",
         "step_failed": "Failed",
         "c1_step1_btn": "Axis1 Data Capture",
+        "c1_idcheck_a1": "Axis1 ID Check (ID Only)",
         "c1_step2": "Axis1 Data Parsing",
         "c1_step3_btn": "Axis2 Data Capture",
+        "c1_idcheck_a2": "Axis2 ID Check (ID Only)",
         "c1_step4": "Axis2 Data Parsing",
         "c1_step5": "Dual-Axis Calibration & Tri-Lists Export",
         "c1_rw_step1_lbl": "Load Rework Whitelist (CSV):",
         "c1_rw_step2_btn": "Rework CAN Data Capture",
         "c1_rw_step3": "Stitch Rework Data & Close Loop",
-        "c2_step1_btn": "Axis1 Verification Data Capture",
-        "c2_step2_btn": "Axis2 Verification Data Capture",
-        "c2_step3": "Validate Data & Generate ProcessedData1~3",
+        "c2_step1_btn": "Axis1 Verification Capture (160g)",
+        "c2_idcheck_a1": "Axis1 ID Check (ID Only)",
+        "c2_single_a1": "Axis1 Single-Run Data Processing (160g)",
+        "c2_step2_btn": "Axis2 Verification Capture (160g)",
+        "c2_idcheck_a2": "Axis2 ID Check (ID Only)",
+        "c2_single_a2": "Axis2 Single-Run Data Processing (160g)",
+        "c2_step3": "Dual-Axis Verification Processing (160g)",
         "c2_step4": "Export Centrifuge 2 Integration Report",
         "c2_rw_step1_lbl": "Load C2 Rework Whitelist (CSV):",
         "c2_rw_step2_btn": "C2 Rework CAN Data Capture",
@@ -495,6 +508,7 @@ class CentrifugeGUI:
         self.consolidator = ResultConsolidator(base_output_dir=self.data_root)
         self.data_merger = DataMerger()
         self.can_collector = ZLGCanCollector()
+        self.last_cal_reg_dir: Optional[str] = None
 
         # 数据缓存字典
         self.c1_mode_a = {
@@ -556,6 +570,8 @@ class CentrifugeGUI:
         # Centrifuge 1 变量 (地址框宽度 24)
         self.c1_axis1_path_var = tk.StringVar(value="")
         self.c1_axis2_path_var = tk.StringVar(value="")
+        self.c1_proc2_axis1_path_var = tk.StringVar(value="")
+        self.c1_proc2_axis2_path_var = tk.StringVar(value="")
         self.c1_rework_list_path_var = tk.StringVar(value="")
         self.c1_rework_can_path_var = tk.StringVar(value="")
         self.c1_rework_axis_var = tk.StringVar(value="Axis1")
@@ -569,13 +585,13 @@ class CentrifugeGUI:
         self.c2_rework_axis_var = tk.StringVar(value="Axis1")
         self.c2_summary_var = tk.StringVar(value="验证状态: 待机就绪")
 
-        # Centrifuge 2 算法参数 (统一尺寸与格式)
+        # Centrifuge 2 算法参数 (修改16: 二次烧录开启SOC，加速度测试仅使用160g单台阶，默认序列 -160 160)
         self.c2_zero_p_var = tk.DoubleVar(value=35.0)
         self.c2_zero_n_var = tk.DoubleVar(value=-35.0)
         self.c2_step_mode_display_var = tk.StringVar(value="自定义序列")
         self.c2_step_mode_var = tk.StringVar(value="custom_sequence")
-        self.c2_fixed_step_var = tk.DoubleVar(value=20.0)
-        self.c2_custom_seq_var = tk.StringVar(value="-160 -80 80 160")
+        self.c2_fixed_step_var = tk.DoubleVar(value=160.0)
+        self.c2_custom_seq_var = tk.StringVar(value="-160 160")
 
         # 需求 4: 顶部良率统计看板变量 (当日PASS、当日FAIL、全部PASS、全部FAIL、当日良率)
         self.stat_today_pass_var = tk.StringVar(value="当日PASS: 0")
@@ -594,9 +610,26 @@ class CentrifugeGUI:
         self.cfg_step_threshold_var = tk.IntVar(value=int(round(self.cent_processor.step_threshold)))
         self.cfg_discard_var = tk.IntVar(value=int(self.cent_processor.discard_frames))
         self.cfg_steady_var = tk.IntVar(value=int(self.cent_processor.steady_points_max))
+        # 修复问题14: 合理台阶数选择取消兼容，严格单模式 4 (40/80/120/160g) 或 2 (80/160g)
+        exp_t = self.cent_processor.expected_step_counts
+        if exp_t == (2,):
+            init_step_mode = "2 (80/160g)"
+            self.cent_processor.expected_step_counts = (2,)
+        else:
+            init_step_mode = "4 (40/80/120/160g)"
+            self.cent_processor.expected_step_counts = (4,)
+        self.cfg_expected_steps_var = tk.StringVar(value=init_step_mode)
+        self.cfg_expected_steps_var.trace_add("write", self._on_expected_steps_changed)
 
         self.cfg_physical_range_var.trace_add("write", self._on_range_changed)
         self.cfg_test_limit_var.trace_add("write", self._on_range_changed)
+
+    def _on_expected_steps_changed(self, *args):
+        val = self.cfg_expected_steps_var.get().strip()
+        if val.startswith("2"):
+            self.cent_processor.expected_step_counts = (2,)
+        else:
+            self.cent_processor.expected_step_counts = (4,)
 
     def _on_range_changed(self, *args):
         try:
@@ -806,8 +839,12 @@ class CentrifugeGUI:
 
         if hasattr(self, "btn_cap_c1_a1") and not self.is_capturing_var.get():
             self.btn_cap_c1_a1.config(text=self._t("c1_step1_btn"))
+            if hasattr(self, "btn_c1_idcheck_a1"):
+                self.btn_c1_idcheck_a1.config(text=self._t("c1_idcheck_a1"))
             self.btn_c1_run_a1.config(text=self._t("c1_step2"))
             self.btn_cap_c1_a2.config(text=self._t("c1_step3_btn"))
+            if hasattr(self, "btn_c1_idcheck_a2"):
+                self.btn_c1_idcheck_a2.config(text=self._t("c1_idcheck_a2"))
             self.btn_c1_run_a2.config(text=self._t("c1_step4"))
             self.btn_c1_run_cal.config(text=self._t("c1_step5"))
             self.btn_c1_clear.config(text=self._t("btn_reset"))
@@ -819,7 +856,15 @@ class CentrifugeGUI:
 
         if hasattr(self, "btn_cap_c2_a1") and not self.is_capturing_var.get():
             self.btn_cap_c2_a1.config(text=self._t("c2_step1_btn"))
+            if hasattr(self, "btn_c2_idcheck_a1"):
+                self.btn_c2_idcheck_a1.config(text=self._t("c2_idcheck_a1"))
+            if hasattr(self, "btn_c2_run_a1"):
+                self.btn_c2_run_a1.config(text=self._t("c2_single_a1"))
             self.btn_cap_c2_a2.config(text=self._t("c2_step2_btn"))
+            if hasattr(self, "btn_c2_idcheck_a2"):
+                self.btn_c2_idcheck_a2.config(text=self._t("c2_idcheck_a2"))
+            if hasattr(self, "btn_c2_run_a2"):
+                self.btn_c2_run_a2.config(text=self._t("c2_single_a2"))
             self.btn_c2_run.config(text=self._t("c2_step3"))
             self.btn_c2_export.config(text=self._t("c2_step4"))
             self.btn_c2_clear.config(text=self._t("btn_reset"))
@@ -868,49 +913,101 @@ class CentrifugeGUI:
         self.step_c1_cap1_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c1_cap1_ind.grid(row=0, column=2, sticky=tk.W, padx=(8, 2), pady=3)
 
-        # Axis1 文件框 浏览
+        # Axis1 文件框 浏览 (修复问题15-第4项: sticky="ew" 与上方按钮完全齐平)
         f_c1_a1_file = ttk.Frame(grid_f)
-        f_c1_a1_file.grid(row=1, column=1, sticky="w", padx=2, pady=2)
-        ttk.Entry(f_c1_a1_file, textvariable=self.c1_axis1_path_var, width=24).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        f_c1_a1_file.grid(row=1, column=1, sticky="ew", padx=2, pady=2)
+        ttk.Entry(f_c1_a1_file, textvariable=self.c1_axis1_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c1_a1_file, text=self._t("btn_browse"), command=self._c1_select_axis1, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
 
+        # 修改16-第2项: 数据解析上方新增 ID Check 按钮 (仅检查器件ID，不检查台阶，ID有器件则正常)
+        ttk.Label(grid_f, text="ID", width=3, anchor=tk.CENTER).grid(row=2, column=0, sticky=tk.W, padx=(0, 4), pady=2)
+        self.btn_c1_idcheck_a1 = ttk.Button(
+            grid_f,
+            text=self._t("c1_idcheck_a1"),
+            command=lambda: self._run_id_check("Centrifuge1", "Axis1"),
+            style="Pipeline.TButton",
+            width=36,
+        )
+        self.btn_c1_idcheck_a1.grid(row=2, column=1, sticky="w", padx=2, pady=2)
+        self.step_c1_id1_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
+        self.step_c1_id1_ind.grid(row=2, column=2, sticky=tk.W, padx=(8, 2), pady=2)
+
         # ② Axis1 数据解析
-        ttk.Label(grid_f, text="②", width=3, anchor=tk.CENTER).grid(row=2, column=0, sticky=tk.W, padx=(0, 4), pady=3)
+        ttk.Label(grid_f, text="②", width=3, anchor=tk.CENTER).grid(row=3, column=0, sticky=tk.W, padx=(0, 4), pady=2)
         self.btn_c1_run_a1 = ttk.Button(grid_f, text=self._t("c1_step2"), command=self._c1_run_axis1, style="Pipeline.TButton", width=36)
-        self.btn_c1_run_a1.grid(row=2, column=1, sticky="w", padx=2, pady=3)
+        self.btn_c1_run_a1.grid(row=3, column=1, sticky="w", padx=2, pady=2)
         self.step_c1_run1_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
-        self.step_c1_run1_ind.grid(row=2, column=2, sticky=tk.W, padx=(8, 2), pady=3)
+        self.step_c1_run1_ind.grid(row=3, column=2, sticky=tk.W, padx=(8, 2), pady=2)
 
         # ③ Axis2 数据采集
-        ttk.Label(grid_f, text="③", width=3, anchor=tk.CENTER).grid(row=3, column=0, sticky=tk.W, padx=(0, 4), pady=3)
+        ttk.Label(grid_f, text="③", width=3, anchor=tk.CENTER).grid(row=4, column=0, sticky=tk.W, padx=(0, 4), pady=2)
         self.btn_cap_c1_a2 = ttk.Button(grid_f, text=self._t("c1_step3_btn"), command=lambda: self._start_live_capture("c1_axis2"), style="Pipeline.TButton", width=36)
-        self.btn_cap_c1_a2.grid(row=3, column=1, sticky="w", padx=2, pady=3)
+        self.btn_cap_c1_a2.grid(row=4, column=1, sticky="w", padx=2, pady=2)
         self.step_c1_cap2_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
-        self.step_c1_cap2_ind.grid(row=3, column=2, sticky=tk.W, padx=(8, 2), pady=3)
+        self.step_c1_cap2_ind.grid(row=4, column=2, sticky=tk.W, padx=(8, 2), pady=2)
 
-        # Axis2 文件框 浏览
+        # Axis2 文件框 浏览 (sticky="ew" 与上方按钮完全对齐)
         f_c1_a2_file = ttk.Frame(grid_f)
-        f_c1_a2_file.grid(row=4, column=1, sticky="w", padx=2, pady=2)
-        ttk.Entry(f_c1_a2_file, textvariable=self.c1_axis2_path_var, width=24).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        f_c1_a2_file.grid(row=5, column=1, sticky="ew", padx=2, pady=2)
+        ttk.Entry(f_c1_a2_file, textvariable=self.c1_axis2_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c1_a2_file, text=self._t("btn_browse"), command=self._c1_select_axis2, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
 
-        # ④ Axis2 数据解析
-        ttk.Label(grid_f, text="④", width=3, anchor=tk.CENTER).grid(row=5, column=0, sticky=tk.W, padx=(0, 4), pady=3)
-        self.btn_c1_run_a2 = ttk.Button(grid_f, text=self._t("c1_step4"), command=self._c1_run_axis2, style="Pipeline.TButton", width=36)
-        self.btn_c1_run_a2.grid(row=5, column=1, sticky="w", padx=2, pady=3)
-        self.step_c1_run2_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
-        self.step_c1_run2_ind.grid(row=5, column=2, sticky=tk.W, padx=(8, 2), pady=3)
+        # 修改16-第2项: Axis2 数据解析上方新增 ID Check 按钮
+        ttk.Label(grid_f, text="ID", width=3, anchor=tk.CENTER).grid(row=6, column=0, sticky=tk.W, padx=(0, 4), pady=2)
+        self.btn_c1_idcheck_a2 = ttk.Button(
+            grid_f,
+            text=self._t("c1_idcheck_a2"),
+            command=lambda: self._run_id_check("Centrifuge1", "Axis2"),
+            style="Pipeline.TButton",
+            width=36,
+        )
+        self.btn_c1_idcheck_a2.grid(row=6, column=1, sticky="w", padx=2, pady=2)
+        self.step_c1_id2_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
+        self.step_c1_id2_ind.grid(row=6, column=2, sticky=tk.W, padx=(8, 2), pady=2)
 
-        # ⑤ 双轴合流标定
-        ttk.Label(grid_f, text="⑤", width=3, anchor=tk.CENTER).grid(row=6, column=0, sticky=tk.W, padx=(0, 4), pady=3)
+        # ④ Axis2 数据解析
+        ttk.Label(grid_f, text="④", width=3, anchor=tk.CENTER).grid(row=7, column=0, sticky=tk.W, padx=(0, 4), pady=2)
+        self.btn_c1_run_a2 = ttk.Button(grid_f, text=self._t("c1_step4"), command=self._c1_run_axis2, style="Pipeline.TButton", width=36)
+        self.btn_c1_run_a2.grid(row=7, column=1, sticky="w", padx=2, pady=2)
+        self.step_c1_run2_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
+        self.step_c1_run2_ind.grid(row=7, column=2, sticky=tk.W, padx=(8, 2), pady=2)
+
+        # 修复问题14: 合理台阶数选择行 (取消兼容，严格 4 台阶或 2 台阶)
+        f_c1_steps = ttk.Frame(grid_f)
+        f_c1_steps.grid(row=8, column=1, columnspan=2, sticky="w", padx=2, pady=(3, 2))
+        ttk.Label(f_c1_steps, text="合理台阶数门禁:").pack(side=tk.LEFT, padx=(0, 6))
+        self.c1_expected_steps_combo = ttk.Combobox(
+            f_c1_steps,
+            textvariable=self.cfg_expected_steps_var,
+            values=["4 (40/80/120/160g)", "2 (80/160g)"],
+            state="readonly",
+            width=20,
+        )
+        self.c1_expected_steps_combo.pack(side=tk.LEFT)
+
+        # 修复问题13 & 15(第4项): ⑤ 双轴合流标定前选择 ProcessedData2_Axis1/Axis2，文件框与上方按钮严格对齐
+        f_c1_p2_a1 = ttk.Frame(grid_f)
+        f_c1_p2_a1.grid(row=9, column=1, sticky="ew", padx=2, pady=2)
+        ttk.Label(f_c1_p2_a1, text="P2_A1:", width=6).pack(side=tk.LEFT)
+        ttk.Entry(f_c1_p2_a1, textvariable=self.c1_proc2_axis1_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Button(f_c1_p2_a1, text=self._t("btn_browse"), command=self._c1_select_proc2_axis1, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
+
+        f_c1_p2_a2 = ttk.Frame(grid_f)
+        f_c1_p2_a2.grid(row=10, column=1, sticky="ew", padx=2, pady=2)
+        ttk.Label(f_c1_p2_a2, text="P2_A2:", width=6).pack(side=tk.LEFT)
+        ttk.Entry(f_c1_p2_a2, textvariable=self.c1_proc2_axis2_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Button(f_c1_p2_a2, text=self._t("btn_browse"), command=self._c1_select_proc2_axis2, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
+
+        # ⑤ 双轴合流标定 (基于 ProcessedData2_Axis1 + ProcessedData2_Axis2)
+        ttk.Label(grid_f, text="⑤", width=3, anchor=tk.CENTER).grid(row=11, column=0, sticky=tk.W, padx=(0, 4), pady=2)
         self.btn_c1_run_cal = ttk.Button(grid_f, text=self._t("c1_step5"), command=self._c1_run_consolidation, style="Pipeline.TButton", width=36)
-        self.btn_c1_run_cal.grid(row=6, column=1, sticky="w", padx=2, pady=3)
+        self.btn_c1_run_cal.grid(row=11, column=1, sticky="w", padx=2, pady=2)
         self.step_c1_cal_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
-        self.step_c1_cal_ind.grid(row=6, column=2, sticky=tk.W, padx=(8, 2), pady=3)
+        self.step_c1_cal_ind.grid(row=11, column=2, sticky=tk.W, padx=(8, 2), pady=2)
 
         # 重置按钮 (完全统一长宽)
         self.btn_c1_clear = ttk.Button(grid_f, text=self._t("btn_reset"), command=self._c1_clear_paths, style="Pipeline.TButton", width=36)
-        self.btn_c1_clear.grid(row=7, column=1, sticky="w", padx=2, pady=(8, 2))
+        self.btn_c1_clear.grid(row=12, column=1, sticky="w", padx=2, pady=(6, 2))
 
     # =========================================================================
     # TAB 2: 第一次离心机补测 (左右两栏并列：左侧补测处理，右侧22通道矩阵)
@@ -938,8 +1035,8 @@ class CentrifugeGUI:
         ttk.Label(grid_f, text="①", width=3, anchor=tk.CENTER).grid(row=0, column=0, sticky=tk.W, padx=(0, 4), pady=3)
         f_c1_rw_file = ttk.Frame(grid_f)
         self.f_c1_rw_file = f_c1_rw_file
-        f_c1_rw_file.grid(row=0, column=1, sticky="w", padx=2, pady=3)
-        ttk.Entry(f_c1_rw_file, textvariable=self.c1_rework_list_path_var, width=24).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        f_c1_rw_file.grid(row=0, column=1, sticky="ew", padx=2, pady=3)
+        ttk.Entry(f_c1_rw_file, textvariable=self.c1_rework_list_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c1_rw_file, text=self._t("btn_browse"), command=self._c1_select_rework_list, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
         self.step_c1_rw_1_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c1_rw_1_ind.grid(row=0, column=2, sticky=tk.W, padx=(8, 2), pady=3)
@@ -961,8 +1058,8 @@ class CentrifugeGUI:
 
         # 补测 CAN 文件框 浏览
         f_c1_rw_can = ttk.Frame(grid_f)
-        f_c1_rw_can.grid(row=3, column=1, sticky="w", padx=2, pady=2)
-        ttk.Entry(f_c1_rw_can, textvariable=self.c1_rework_can_path_var, width=24).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        f_c1_rw_can.grid(row=3, column=1, sticky="ew", padx=2, pady=2)
+        ttk.Entry(f_c1_rw_can, textvariable=self.c1_rework_can_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c1_rw_can, text=self._t("btn_browse"), command=self._c1_select_rework_can, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
 
         # ③ 执行补测数据缝合
@@ -1001,50 +1098,101 @@ class CentrifugeGUI:
         grid_f.columnconfigure(1, weight=0, minsize=320)
         grid_f.columnconfigure(2, weight=0, minsize=100)
 
-        # ① Axis1 验证数据采集 (统一 width=36)
-        ttk.Label(grid_f, text="①", width=3, anchor=tk.CENTER).grid(row=0, column=0, sticky=tk.W, padx=(0, 4), pady=3)
+        # ① Axis1 验证数据采集 (160g)
+        ttk.Label(grid_f, text="①", width=3, anchor=tk.CENTER).grid(row=0, column=0, sticky=tk.W, padx=(0, 4), pady=2)
         self.btn_cap_c2_a1 = ttk.Button(grid_f, text=self._t("c2_step1_btn"), command=lambda: self._start_live_capture("c2_axis1"), style="Pipeline.TButton", width=36)
-        self.btn_cap_c2_a1.grid(row=0, column=1, sticky="w", padx=2, pady=3)
+        self.btn_cap_c2_a1.grid(row=0, column=1, sticky="w", padx=2, pady=2)
         self.step_c2_cap1_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
-        self.step_c2_cap1_ind.grid(row=0, column=2, sticky=tk.W, padx=(8, 2), pady=3)
+        self.step_c2_cap1_ind.grid(row=0, column=2, sticky=tk.W, padx=(8, 2), pady=2)
 
         # Axis1 文件框 浏览
         f_c2_a1_file = ttk.Frame(grid_f)
-        f_c2_a1_file.grid(row=1, column=1, sticky="w", padx=2, pady=2)
-        ttk.Entry(f_c2_a1_file, textvariable=self.c2_axis1_path_var, width=24).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        f_c2_a1_file.grid(row=1, column=1, sticky="ew", padx=2, pady=2)
+        ttk.Entry(f_c2_a1_file, textvariable=self.c2_axis1_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c2_a1_file, text=self._t("btn_browse"), command=self._c2_select_axis1, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
 
-        # ② Axis2 验证数据采集 (统一 width=36)
-        ttk.Label(grid_f, text="②", width=3, anchor=tk.CENTER).grid(row=2, column=0, sticky=tk.W, padx=(0, 4), pady=3)
+        # 修改16-第2项: Axis1 数据解析上方新增 ID Check 按钮
+        ttk.Label(grid_f, text="ID", width=3, anchor=tk.CENTER).grid(row=2, column=0, sticky=tk.W, padx=(0, 4), pady=2)
+        self.btn_c2_idcheck_a1 = ttk.Button(
+            grid_f,
+            text=self._t("c2_idcheck_a1"),
+            command=lambda: self._run_id_check("Centrifuge2", "Axis1"),
+            style="Pipeline.TButton",
+            width=36,
+        )
+        self.btn_c2_idcheck_a1.grid(row=2, column=1, sticky="w", padx=2, pady=2)
+        self.step_c2_id1_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
+        self.step_c2_id1_ind.grid(row=2, column=2, sticky=tk.W, padx=(8, 2), pady=2)
+
+        # 修改16-第1项: ② Axis1 一次测试数据处理 (160g 单台阶)
+        ttk.Label(grid_f, text="②", width=3, anchor=tk.CENTER).grid(row=3, column=0, sticky=tk.W, padx=(0, 4), pady=2)
+        self.btn_c2_run_a1 = ttk.Button(
+            grid_f,
+            text=self._t("c2_single_a1"),
+            command=lambda: self._c2_run_single_axis("Axis1"),
+            style="Pipeline.TButton",
+            width=36,
+        )
+        self.btn_c2_run_a1.grid(row=3, column=1, sticky="w", padx=2, pady=2)
+        self.step_c2_run1_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
+        self.step_c2_run1_ind.grid(row=3, column=2, sticky=tk.W, padx=(8, 2), pady=2)
+
+        # ③ Axis2 验证数据采集 (160g)
+        ttk.Label(grid_f, text="③", width=3, anchor=tk.CENTER).grid(row=4, column=0, sticky=tk.W, padx=(0, 4), pady=2)
         self.btn_cap_c2_a2 = ttk.Button(grid_f, text=self._t("c2_step2_btn"), command=lambda: self._start_live_capture("c2_axis2"), style="Pipeline.TButton", width=36)
-        self.btn_cap_c2_a2.grid(row=2, column=1, sticky="w", padx=2, pady=3)
+        self.btn_cap_c2_a2.grid(row=4, column=1, sticky="w", padx=2, pady=2)
         self.step_c2_cap2_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
-        self.step_c2_cap2_ind.grid(row=2, column=2, sticky=tk.W, padx=(8, 2), pady=3)
+        self.step_c2_cap2_ind.grid(row=4, column=2, sticky=tk.W, padx=(8, 2), pady=2)
 
         # Axis2 文件框 浏览
         f_c2_a2_file = ttk.Frame(grid_f)
-        f_c2_a2_file.grid(row=3, column=1, sticky="w", padx=2, pady=2)
-        ttk.Entry(f_c2_a2_file, textvariable=self.c2_axis2_path_var, width=24).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        f_c2_a2_file.grid(row=5, column=1, sticky="ew", padx=2, pady=2)
+        ttk.Entry(f_c2_a2_file, textvariable=self.c2_axis2_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c2_a2_file, text=self._t("btn_browse"), command=self._c2_select_axis2, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
 
-        # 算法指标与拟合参数 (columnspan=2 避免撑宽按钮列)
+        # 修改16-第2项: Axis2 数据解析上方新增 ID Check 按钮
+        ttk.Label(grid_f, text="ID", width=3, anchor=tk.CENTER).grid(row=6, column=0, sticky=tk.W, padx=(0, 4), pady=2)
+        self.btn_c2_idcheck_a2 = ttk.Button(
+            grid_f,
+            text=self._t("c2_idcheck_a2"),
+            command=lambda: self._run_id_check("Centrifuge2", "Axis2"),
+            style="Pipeline.TButton",
+            width=36,
+        )
+        self.btn_c2_idcheck_a2.grid(row=6, column=1, sticky="w", padx=2, pady=2)
+        self.step_c2_id2_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
+        self.step_c2_id2_ind.grid(row=6, column=2, sticky=tk.W, padx=(8, 2), pady=2)
+
+        # 修改16-第1项: ④ Axis2 一次测试数据处理 (160g 单台阶)
+        ttk.Label(grid_f, text="④", width=3, anchor=tk.CENTER).grid(row=7, column=0, sticky=tk.W, padx=(0, 4), pady=2)
+        self.btn_c2_run_a2 = ttk.Button(
+            grid_f,
+            text=self._t("c2_single_a2"),
+            command=lambda: self._c2_run_single_axis("Axis2"),
+            style="Pipeline.TButton",
+            width=36,
+        )
+        self.btn_c2_run_a2.grid(row=7, column=1, sticky="w", padx=2, pady=2)
+        self.step_c2_run2_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
+        self.step_c2_run2_ind.grid(row=7, column=2, sticky=tk.W, padx=(8, 2), pady=2)
+
+        # 算法指标与拟合参数 (紧凑两列布局，避免二次烧录 160g 页面纵向过高)
         f_param = ttk.Frame(grid_f)
-        f_param.grid(row=4, column=1, columnspan=2, sticky="w", padx=2, pady=(4, 4))
+        f_param.grid(row=8, column=1, columnspan=2, sticky="w", padx=2, pady=(3, 3))
 
         PARAM_INPUT_WIDTH = 12
 
-        # 零偏正阈值
+        # 第0行: 零偏正/负阈值
         ttk.Label(f_param, text=self._t("c2_zero_p")).grid(row=0, column=0, sticky=tk.W, padx=2, pady=2)
         self.entry_c2_zero_p = ttk.Entry(f_param, textvariable=self.c2_zero_p_var, width=PARAM_INPUT_WIDTH)
         self.entry_c2_zero_p.grid(row=0, column=1, sticky=tk.W, padx=2, pady=2)
 
-        # 零偏负阈值
-        ttk.Label(f_param, text=self._t("c2_zero_n")).grid(row=1, column=0, sticky=tk.W, padx=2, pady=2)
+        ttk.Label(f_param, text=self._t("c2_zero_n")).grid(row=0, column=2, sticky=tk.W, padx=(10, 2), pady=2)
         self.entry_c2_zero_n = ttk.Entry(f_param, textvariable=self.c2_zero_n_var, width=PARAM_INPUT_WIDTH)
-        self.entry_c2_zero_n.grid(row=1, column=1, sticky=tk.W, padx=2, pady=2)
+        self.entry_c2_zero_n.grid(row=0, column=3, sticky=tk.W, padx=2, pady=2)
 
-        # 步进模式 (默认: 自定义序列)
-        ttk.Label(f_param, text=self._t("c2_step_mode")).grid(row=2, column=0, sticky=tk.W, padx=2, pady=2)
+        # 第1行: 步进模式 + 固定步长
+        ttk.Label(f_param, text=self._t("c2_step_mode")).grid(row=1, column=0, sticky=tk.W, padx=2, pady=2)
         self.c2_mode_combo = ttk.Combobox(
             f_param,
             textvariable=self.c2_step_mode_display_var,
@@ -1052,37 +1200,36 @@ class CentrifugeGUI:
             state="readonly",
             width=PARAM_INPUT_WIDTH
         )
-        self.c2_mode_combo.grid(row=2, column=1, sticky=tk.W, padx=2, pady=2)
+        self.c2_mode_combo.grid(row=1, column=1, sticky=tk.W, padx=2, pady=2)
         self.c2_mode_combo.bind("<<ComboboxSelected>>", self._on_c2_mode_selected)
 
-        # 固定步长
-        ttk.Label(f_param, text=self._t("c2_fixed_step")).grid(row=3, column=0, sticky=tk.W, padx=2, pady=2)
+        ttk.Label(f_param, text=self._t("c2_fixed_step")).grid(row=1, column=2, sticky=tk.W, padx=(10, 2), pady=2)
         self.entry_c2_fixed_step = ttk.Entry(f_param, textvariable=self.c2_fixed_step_var, width=PARAM_INPUT_WIDTH)
-        self.entry_c2_fixed_step.grid(row=3, column=1, sticky=tk.W, padx=2, pady=2)
+        self.entry_c2_fixed_step.grid(row=1, column=3, sticky=tk.W, padx=2, pady=2)
 
-        # 自定义序列
-        ttk.Label(f_param, text=self._t("c2_custom_seq")).grid(row=4, column=0, sticky=tk.W, padx=2, pady=2)
+        # 第2行: 自定义序列 (仅 160g 单台阶: 默认 -160 160)
+        ttk.Label(f_param, text=self._t("c2_custom_seq")).grid(row=2, column=0, sticky=tk.W, padx=2, pady=2)
         self.entry_c2_custom_seq = ttk.Entry(f_param, textvariable=self.c2_custom_seq_var, width=PARAM_INPUT_WIDTH)
-        self.entry_c2_custom_seq.grid(row=4, column=1, sticky=tk.W, padx=2, pady=2)
-        ttk.Label(f_param, text="(默认: -160 -80 80 160)", foreground="#78909C").grid(row=4, column=2, sticky=tk.W, padx=(4, 2), pady=2)
+        self.entry_c2_custom_seq.grid(row=2, column=1, sticky=tk.W, padx=2, pady=2)
+        ttk.Label(f_param, text="(默认: -160 160，二次烧录仅测160g)", foreground="#78909C").grid(row=2, column=2, columnspan=2, sticky=tk.W, padx=(10, 2), pady=2)
 
-        # ③ 执行验证处理 (统一 width=36)
-        ttk.Label(grid_f, text="③", width=3, anchor=tk.CENTER).grid(row=5, column=0, sticky=tk.W, padx=(0, 4), pady=3)
+        # ⑤ 执行双轴验证处理 (160g)
+        ttk.Label(grid_f, text="⑤", width=3, anchor=tk.CENTER).grid(row=9, column=0, sticky=tk.W, padx=(0, 4), pady=2)
         self.btn_c2_run = ttk.Button(grid_f, text=self._t("c2_step3"), command=self._c2_run_processing, style="Pipeline.TButton", width=36)
-        self.btn_c2_run.grid(row=5, column=1, sticky="w", padx=2, pady=3)
+        self.btn_c2_run.grid(row=9, column=1, sticky="w", padx=2, pady=2)
         self.step_c2_proc_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
-        self.step_c2_proc_ind.grid(row=5, column=2, sticky=tk.W, padx=(8, 2), pady=3)
+        self.step_c2_proc_ind.grid(row=9, column=2, sticky=tk.W, padx=(8, 2), pady=2)
 
-        # ④ 导出整合测试报表 (统一 width=36)
-        ttk.Label(grid_f, text="④", width=3, anchor=tk.CENTER).grid(row=6, column=0, sticky=tk.W, padx=(0, 4), pady=3)
+        # ⑥ 导出整合测试报表
+        ttk.Label(grid_f, text="⑥", width=3, anchor=tk.CENTER).grid(row=10, column=0, sticky=tk.W, padx=(0, 4), pady=2)
         self.btn_c2_export = ttk.Button(grid_f, text=self._t("c2_step4"), command=self._c2_export_integration, style="Pipeline.TButton", width=36)
-        self.btn_c2_export.grid(row=6, column=1, sticky="w", padx=2, pady=3)
+        self.btn_c2_export.grid(row=10, column=1, sticky="w", padx=2, pady=2)
         self.step_c2_exp_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
-        self.step_c2_exp_ind.grid(row=6, column=2, sticky=tk.W, padx=(8, 2), pady=3)
+        self.step_c2_exp_ind.grid(row=10, column=2, sticky=tk.W, padx=(8, 2), pady=2)
 
         # 重置按钮 (完全统一长宽)
         self.btn_c2_clear = ttk.Button(grid_f, text=self._t("btn_reset"), command=self._c2_clear_paths, style="Pipeline.TButton", width=36)
-        self.btn_c2_clear.grid(row=7, column=1, sticky="w", padx=2, pady=(8, 2))
+        self.btn_c2_clear.grid(row=11, column=1, sticky="w", padx=2, pady=(5, 2))
 
     def _on_c2_mode_selected(self, event=None):
         val = self.c2_step_mode_display_var.get()
@@ -1117,8 +1264,8 @@ class CentrifugeGUI:
         ttk.Label(grid_f, text="①", width=3, anchor=tk.CENTER).grid(row=0, column=0, sticky=tk.W, padx=(0, 4), pady=3)
         f_c2_rw_file = ttk.Frame(grid_f)
         self.f_c2_rw_file = f_c2_rw_file
-        f_c2_rw_file.grid(row=0, column=1, sticky="w", padx=2, pady=3)
-        ttk.Entry(f_c2_rw_file, textvariable=self.c2_rework_list_path_var, width=24).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        f_c2_rw_file.grid(row=0, column=1, sticky="ew", padx=2, pady=3)
+        ttk.Entry(f_c2_rw_file, textvariable=self.c2_rework_list_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c2_rw_file, text=self._t("btn_browse"), command=self._c2_select_rework_list, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
         self.step_c2_rw_1_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c2_rw_1_ind.grid(row=0, column=2, sticky=tk.W, padx=(8, 2), pady=3)
@@ -1140,8 +1287,8 @@ class CentrifugeGUI:
 
         # C2 补测 CAN 文件框 浏览
         f_c2_rw_can = ttk.Frame(grid_f)
-        f_c2_rw_can.grid(row=3, column=1, sticky="w", padx=2, pady=2)
-        ttk.Entry(f_c2_rw_can, textvariable=self.c2_rework_can_path_var, width=24).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        f_c2_rw_can.grid(row=3, column=1, sticky="ew", padx=2, pady=2)
+        ttk.Entry(f_c2_rw_can, textvariable=self.c2_rework_can_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c2_rw_can, text=self._t("btn_browse"), command=self._c2_select_rework_can, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
 
         # ③ 执行补测数据缝合与校验闭环归档 (统一 width=36)
@@ -1196,8 +1343,18 @@ class CentrifugeGUI:
         ttk.Entry(box, textvariable=self.cfg_discard_var, width=10).grid(row=7, column=1, sticky=tk.W, padx=5, pady=4)
         ttk.Label(box, text="(默认 30 帧)").grid(row=7, column=2, sticky=tk.W, padx=6, pady=4)
 
+        ttk.Label(box, text="预期合理台阶数门禁:").grid(row=8, column=0, sticky=tk.W, padx=5, pady=4)
+        ttk.Combobox(
+            box,
+            textvariable=self.cfg_expected_steps_var,
+            values=["4 (40/80/120/160g)", "2 (80/160g)"],
+            state="readonly",
+            width=20,
+        ).grid(row=8, column=1, sticky=tk.W, padx=5, pady=4)
+        ttk.Label(box, text="(严格模式，不兼容其他台阶数)").grid(row=8, column=2, sticky=tk.W, padx=6, pady=4)
+
         btn_save = ttk.Button(box, text=self._t("btn_save_cfg"), command=self._save_settings, width=24)
-        btn_save.grid(row=8, column=0, columnspan=2, padx=5, pady=10, sticky=tk.W)
+        btn_save.grid(row=9, column=0, columnspan=2, padx=5, pady=10, sticky=tk.W)
 
     # =========================================================================
     # 底部公共区域：日志标题加粗 (需求 1)
@@ -1229,6 +1386,13 @@ class CentrifugeGUI:
         ttk.Button(f_actions, text=self._t("btn_open_c1_dir"), command=lambda: self._open_directory("Centrifuge1"), width=20).pack(side=tk.LEFT, padx=3)
         ttk.Button(f_actions, text=self._t("btn_open_c2_dir"), command=lambda: self._open_directory("Centrifuge2"), width=20).pack(side=tk.LEFT, padx=3)
         ttk.Button(f_actions, text=self._t("btn_open_mtp_dir"), command=lambda: self._open_directory("MTP_DATA"), width=20).pack(side=tk.LEFT, padx=3)
+        self.btn_batch_patch_reg = ttk.Button(
+            f_actions,
+            text="批量修改寄存器TXT",
+            command=self._open_register_patch_dialog,
+            width=20,
+        )
+        self.btn_batch_patch_reg.pack(side=tk.LEFT, padx=3)
         ttk.Button(f_actions, text=self._t("btn_clear_log"), command=self._clear_console, width=16).pack(side=tk.RIGHT, padx=3)
 
     # =========================================================================
@@ -1314,12 +1478,14 @@ class CentrifugeGUI:
             cfg.set("Calibration", "step_threshold_lsb", str(self.cent_processor.step_threshold))
             cfg.set("Calibration", "discard_frames", str(self.cent_processor.discard_frames))
             cfg.set("Calibration", "steady_points_max", str(self.cent_processor.steady_points_max))
+            exp_str = ",".join(str(x) for x in self.cent_processor.expected_step_counts) if self.cent_processor.expected_step_counts else "0"
+            cfg.set("Calibration", "expected_step_counts", exp_str)
 
             with open(self.config_path, "w", encoding="utf-8") as f:
                 cfg.write(f)
 
             messagebox.showinfo("配置成功", "参数已成功生效并持久化保存至 settings.ini！")
-            self.log(f"[参数更新] 物理量程={p_range}g, 测试上限={t_limit}g, 折算比={scale:.3f}x")
+            self.log(f"[参数更新] 物理量程={p_range}g, 测试上限={t_limit}g, 折算比={scale:.3f}x, 合理台阶门禁={exp_str}")
         except ValueError as e:
             messagebox.showerror("参数错误", f"输入的参数不合法: {str(e)}")
 
@@ -1558,14 +1724,22 @@ class CentrifugeGUI:
         self._increment_lot()
         self.c1_axis1_path_var.set("")
         self.c1_axis2_path_var.set("")
+        self.c1_proc2_axis1_path_var.set("")
+        self.c1_proc2_axis2_path_var.set("")
         self.c1_mode_a["axis1_file"] = None
         self.c1_mode_a["axis2_file"] = None
         self.c1_mode_a["axis1_results"] = None
         self.c1_mode_a["axis2_results"] = None
+        self.c1_mode_a["axis1_parsed_file"] = None
+        self.c1_mode_a["axis2_parsed_file"] = None
+        self.c1_mode_a["proc2_axis1_file"] = None
+        self.c1_mode_a["proc2_axis2_file"] = None
 
         for ind in [getattr(self, "step_c1_cap1_ind", None),
+                    getattr(self, "step_c1_id1_ind", None),
                     getattr(self, "step_c1_run1_ind", None),
                     getattr(self, "step_c1_cap2_ind", None),
+                    getattr(self, "step_c1_id2_ind", None),
                     getattr(self, "step_c1_run2_ind", None),
                     getattr(self, "step_c1_cal_ind", None)]:
             if ind:
@@ -1593,11 +1767,154 @@ class CentrifugeGUI:
             self.step_c1_cap2_ind.set_state("success", self._t("step_success"))
             self.log(f"[Centrifuge 1] 载入 Axis2 原始数据: {os.path.abspath(path)}")
 
+    def _c1_select_proc2_axis1(self):
+        path = self._browse_file(self.c1_proc2_axis1_path_var, "选择 CrashSensor_Centrifuge1_ProcessedData2_Axis1 CSV")
+        if path:
+            self.c1_mode_a["proc2_axis1_file"] = path
+            self.c1_proc2_axis1_path_var.set(path)
+            self.log(f"[Centrifuge 1] 载入 ProcessedData2_Axis1: {os.path.abspath(path)}")
+
+    def _c1_select_proc2_axis2(self):
+        path = self._browse_file(self.c1_proc2_axis2_path_var, "选择 CrashSensor_Centrifuge1_ProcessedData2_Axis2 CSV")
+        if path:
+            self.c1_mode_a["proc2_axis2_file"] = path
+            self.c1_proc2_axis2_path_var.set(path)
+            self.log(f"[Centrifuge 1] 载入 ProcessedData2_Axis2: {os.path.abspath(path)}")
+
+    # =========================================================================
+    # 修改16-第2项: 独立 ID Check 按钮处理 (只检查器件 ID，不对台阶进行检查，ID 有器件则正常)
+    # =========================================================================
+    def _run_id_check(self, centrifuge_id: str, axis: str):
+        if centrifuge_id == "Centrifuge1":
+            path_var = self.c1_axis1_path_var if axis == "Axis1" else self.c1_axis2_path_var
+            mode_dict = self.c1_mode_a
+            file_key = "axis1_file" if axis == "Axis1" else "axis2_file"
+            cap_ind = self.step_c1_cap1_ind if axis == "Axis1" else self.step_c1_cap2_ind
+            id_ind = self.step_c1_id1_ind if axis == "Axis1" else self.step_c1_id2_ind
+            matrix = getattr(self, "c1_channel_matrix", None)
+        else:
+            path_var = self.c2_axis1_path_var if axis == "Axis1" else self.c2_axis2_path_var
+            mode_dict = self.c2_mode_a
+            file_key = "axis1_file" if axis == "Axis1" else "axis2_file"
+            cap_ind = self.step_c2_cap1_ind if axis == "Axis1" else self.step_c2_cap2_ind
+            id_ind = self.step_c2_id1_ind if axis == "Axis1" else self.step_c2_id2_ind
+            matrix = getattr(self, "c2_channel_matrix", None)
+
+        file_path = path_var.get().strip() or mode_dict.get(file_key)
+        if not file_path or not os.path.exists(file_path):
+            picked = self._browse_file(path_var, f"选择 {centrifuge_id} {axis} CAN 数据 CSV (执行 ID Check)")
+            if not picked or not os.path.exists(picked):
+                return
+            file_path = picked
+            path_var.set(file_path)
+            if cap_ind:
+                cap_ind.set_state("success", self._t("step_success"))
+        mode_dict[file_key] = file_path
+
+        lot_raw = self.lot_var.get().strip() or "1"
+        lot_id = f"LOT{lot_raw}" if not lot_raw.upper().startswith("LOT") else lot_raw
+        date_str = self.date_var.get().strip()
+
+        if id_ind:
+            id_ind.set_state("running", self._t("step_running"))
+        self.status_var.set(f"{centrifuge_id} {axis} ID Check 检查中...")
+
+        def task():
+            self.log(f">>> [{centrifuge_id} {axis} ID Check] 仅检查器件 ID，不对加速度台阶进行检查...")
+            try:
+                parsed = self.can_parser.parse_can_raw_csv(file_path)
+                slots = parsed.get("slots", {})
+                dirs = self.consolidator.organize_directories(
+                    date_str=date_str, lot_id=lot_id, centrifuge_id=centrifuge_id
+                )
+                ts_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                id_csv = self.consolidator.export_axis_idcheck_only(
+                    lot_dir=dirs["normal_lot_dir"],
+                    timestamp=ts_str,
+                    axis=axis,
+                    parsed_slots=slots,
+                    centrifuge_id=centrifuge_id,
+                )
+
+                valid_cnt = 0
+                empty_cnt = 0
+                err_cnt = 0
+                for b_id, s_id in CHANNEL_TO_BOARD_SENSOR.values():
+                    s_idx = CentrifugeCANParser.get_global_slot_index(b_id, s_id)
+                    sdata = slots.get(s_idx, {})
+                    if sdata.get("is_valid"):
+                        valid_cnt += 1
+                    elif not sdata or sdata.get("status_msg") == "空载通道 (无器件)":
+                        empty_cnt += 1
+                    else:
+                        err_cnt += 1
+
+                self.log(
+                    f"[{centrifuge_id} {axis} ID Check 完成] 有效器件(正常): {valid_cnt} 颗 | "
+                    f"空载: {empty_cnt} 通道 | ID异常: {err_cnt} 通道 (未检查台阶)"
+                )
+                self.log(f" -> [IdCheck 报表]: {os.path.abspath(id_csv)}")
+                self.dispatch_to_main(
+                    self._on_id_check_done, centrifuge_id, axis, slots, id_ind, matrix, valid_cnt, empty_cnt, err_cnt, id_csv
+                )
+            except Exception as e:
+                self.log(f"[错误] {centrifuge_id} {axis} ID Check 失败: {str(e)}")
+                if id_ind:
+                    self.dispatch_to_main(id_ind.set_state, "error", self._t("step_failed"))
+                self.dispatch_to_main(messagebox.showerror, "ID Check 错误", f"{centrifuge_id} {axis} ID Check 异常: {str(e)}")
+                self.dispatch_to_main(self.status_var.set, f"{centrifuge_id} {axis} ID Check 失败")
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _on_id_check_done(
+        self,
+        centrifuge_id: str,
+        axis: str,
+        parsed_slots: Dict[int, Any],
+        id_ind,
+        matrix,
+        valid_cnt: int,
+        empty_cnt: int,
+        err_cnt: int,
+        id_csv: str,
+    ):
+        if id_ind:
+            id_ind.set_state("success" if err_cnt == 0 else "error", self._t("step_success") if err_cnt == 0 else self._t("step_failed"))
+        self.status_var.set(f"{centrifuge_id} {axis} ID Check 完成 (有效器件 {valid_cnt} 颗)")
+
+        if matrix is not None:
+            matrix.reset_all()
+            matrix.set_data_name(f"{axis} ID Check")
+            for b_id, s_id in CHANNEL_TO_BOARD_SENSOR.values():
+                s_idx = CentrifugeCANParser.get_global_slot_index(b_id, s_id)
+                sdata = (parsed_slots or {}).get(s_idx, {})
+                dev_c = sdata.get("device_code_11", "")
+                if sdata.get("is_valid"):
+                    matrix.set_channel_status(b_id, s_id, "pass", dev_code=dev_c, val="正常")
+                elif not sdata or sdata.get("status_msg") == "空载通道 (无器件)":
+                    matrix.set_channel_status(b_id, s_id, "missing", dev_code="", val="空载")
+                else:
+                    matrix.set_channel_status(b_id, s_id, "fail", dev_code=dev_c, val="ID异常")
+
+        messagebox.showinfo(
+            "ID Check 完成",
+            f"【{centrifuge_id} {axis} ID Check 检查完成】\n"
+            f"(仅检查器件 ID，不对加速度台阶进行检查；ID 有器件即判定正常)\n\n"
+            f"• 检测到有效器件 (正常): {valid_cnt} 颗\n"
+            f"• 空载通道 (无器件): {empty_cnt} 通道\n"
+            f"• ID 通信异常: {err_cnt} 通道\n\n"
+            f"IdCheck 文件已导出:\n{os.path.abspath(id_csv)}"
+        )
+
     def _c1_run_axis1(self):
         file_path = self.c1_axis1_path_var.get().strip() or self.c1_mode_a.get("axis1_file")
         if not file_path or not os.path.exists(file_path):
-            messagebox.showwarning("提示", "请先选择或采集有效的 Centrifuge1 Axis1 数据文件！")
-            return
+            picked = self._browse_file(self.c1_axis1_path_var, "选择 Centrifuge1 Axis1 CAN 数据 CSV")
+            if not picked or not os.path.exists(picked):
+                return
+            file_path = picked
+            self.c1_axis1_path_var.set(file_path)
+            self.step_c1_cap1_ind.set_state("success", self._t("step_success"))
         self.c1_mode_a["axis1_file"] = file_path
 
         lot_raw = self.lot_var.get().strip() or "1"
@@ -1613,10 +1930,11 @@ class CentrifugeGUI:
             try:
                 parsed = self.can_parser.parse_can_raw_csv(file_path)
                 self.c1_mode_a["axis1_results"] = parsed
+                self.c1_mode_a["axis1_parsed_file"] = file_path
                 valid_count = sum(1 for s in parsed["slots"].values() if s.get("is_valid"))
                 self.log(f"[Axis1 完成] 成功提取 24 槽位数据，有效芯片: {valid_count} 颗")
 
-                # 生成 ProcessedData1_Axis1 与 IdCheck_Axis1
+                # 生成 ProcessedData1_Axis1、IdCheck_Axis1 及过程文件 (ProcessedData2_Axis1 + 波形台阶图)
                 dirs = self.consolidator.organize_directories(date_str=date_str, lot_id=lot_id, centrifuge_id="Centrifuge1")
                 ts_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
                 series_map = self.can_parser.extract_dynamic_acceleration_series(file_path)
@@ -1629,8 +1947,33 @@ class CentrifugeGUI:
                     paired_neg_series_map=None,
                     centrifuge_id="Centrifuge1"
                 )
-                self.log(f" -> [图5/8规范输出] 成功产出: {os.path.abspath(exported_files['proc1'])}")
-                self.log(f" -> [图5/8规范输出] 成功产出: {os.path.abspath(exported_files['id_check'])}")
+                proc_artifacts = self.consolidator.export_axis_process_artifacts(
+                    lot_dir=dirs["normal_lot_dir"],
+                    timestamp=ts_str,
+                    axis="Axis1",
+                    parsed_slots=parsed["slots"],
+                    series_map=series_map,
+                    cent_processor=self.cent_processor,
+                    centrifuge_id="Centrifuge1",
+                    generate_plots=True,
+                )
+                # 将识别到的实测峰值均值与异常跳变/共振重启标志回填到 slots 供 22 通道矩阵展示
+                for s_idx, a_info in proc_artifacts.get("analysis_map", {}).items():
+                    if s_idx in parsed["slots"]:
+                        if a_info.get("peak_mean") is not None:
+                            parsed["slots"][s_idx]["mean_acceleration"] = a_info["peak_mean"]
+                        if a_info.get("is_fault"):
+                            parsed["slots"][s_idx]["is_valid"] = False
+                            parsed["slots"][s_idx]["status_msg"] = "; ".join(a_info.get("fault_reasons", ["异常跳变/重启"]))
+                            self.log(f" [!] Axis1 通道异常 (Slot {s_idx}, {parsed['slots'][s_idx].get('device_code_11')}): {parsed['slots'][s_idx]['status_msg']}")
+
+                self.c1_mode_a["proc2_axis1_file"] = proc_artifacts["proc2"]
+                self.dispatch_to_main(self.c1_proc2_axis1_path_var.set, proc_artifacts["proc2"])
+
+                self.log(f" -> [规范输出] ProcessedData1: {os.path.abspath(exported_files['proc1'])}")
+                self.log(f" -> [规范输出] IdCheck: {os.path.abspath(exported_files['id_check'])}")
+                self.log(f" -> [过程文件] ProcessedData2 (可手动编辑后供步骤⑤合流): {os.path.abspath(proc_artifacts['proc2'])}")
+                self.log(f" -> [过程图谱] 已生成 {len(proc_artifacts['plot_files'])} 张单轴台阶波形图: {os.path.abspath(proc_artifacts['plot_dir'])}")
 
                 self.dispatch_to_main(self._c1_on_axis1_done, parsed["slots"])
             except Exception as e:
@@ -1676,8 +2019,12 @@ class CentrifugeGUI:
     def _c1_run_axis2(self):
         file_path = self.c1_axis2_path_var.get().strip() or self.c1_mode_a.get("axis2_file")
         if not file_path or not os.path.exists(file_path):
-            messagebox.showwarning("提示", "请先选择或采集有效的 Centrifuge1 Axis2 数据文件！")
-            return
+            picked = self._browse_file(self.c1_axis2_path_var, "选择 Centrifuge1 Axis2 CAN 数据 CSV")
+            if not picked or not os.path.exists(picked):
+                return
+            file_path = picked
+            self.c1_axis2_path_var.set(file_path)
+            self.step_c1_cap2_ind.set_state("success", self._t("step_success"))
         self.c1_mode_a["axis2_file"] = file_path
 
         lot_raw = self.lot_var.get().strip() or "1"
@@ -1693,10 +2040,11 @@ class CentrifugeGUI:
             try:
                 parsed = self.can_parser.parse_can_raw_csv(file_path)
                 self.c1_mode_a["axis2_results"] = parsed
+                self.c1_mode_a["axis2_parsed_file"] = file_path
                 valid_count = sum(1 for s in parsed["slots"].values() if s.get("is_valid"))
                 self.log(f"[Axis2 完成] 成功提取 24 槽位数据，有效芯片: {valid_count} 颗")
 
-                # 生成 ProcessedData1_Axis2 与 IdCheck_Axis2
+                # 生成 ProcessedData1_Axis2、IdCheck_Axis2 及过程文件 (ProcessedData2_Axis2 + 波形台阶图)
                 dirs = self.consolidator.organize_directories(date_str=date_str, lot_id=lot_id, centrifuge_id="Centrifuge1")
                 ts_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
                 series_map = self.can_parser.extract_dynamic_acceleration_series(file_path)
@@ -1709,8 +2057,32 @@ class CentrifugeGUI:
                     paired_neg_series_map=None,
                     centrifuge_id="Centrifuge1"
                 )
-                self.log(f" -> [图5/8规范输出] 成功产出: {os.path.abspath(exported_files['proc1'])}")
-                self.log(f" -> [图5/8规范输出] 成功产出: {os.path.abspath(exported_files['id_check'])}")
+                proc_artifacts = self.consolidator.export_axis_process_artifacts(
+                    lot_dir=dirs["normal_lot_dir"],
+                    timestamp=ts_str,
+                    axis="Axis2",
+                    parsed_slots=parsed["slots"],
+                    series_map=series_map,
+                    cent_processor=self.cent_processor,
+                    centrifuge_id="Centrifuge1",
+                    generate_plots=True,
+                )
+                for s_idx, a_info in proc_artifacts.get("analysis_map", {}).items():
+                    if s_idx in parsed["slots"]:
+                        if a_info.get("peak_mean") is not None:
+                            parsed["slots"][s_idx]["mean_acceleration"] = a_info["peak_mean"]
+                        if a_info.get("is_fault"):
+                            parsed["slots"][s_idx]["is_valid"] = False
+                            parsed["slots"][s_idx]["status_msg"] = "; ".join(a_info.get("fault_reasons", ["异常跳变/重启"]))
+                            self.log(f" [!] Axis2 通道异常 (Slot {s_idx}, {parsed['slots'][s_idx].get('device_code_11')}): {parsed['slots'][s_idx]['status_msg']}")
+
+                self.c1_mode_a["proc2_axis2_file"] = proc_artifacts["proc2"]
+                self.dispatch_to_main(self.c1_proc2_axis2_path_var.set, proc_artifacts["proc2"])
+
+                self.log(f" -> [规范输出] ProcessedData1: {os.path.abspath(exported_files['proc1'])}")
+                self.log(f" -> [规范输出] IdCheck: {os.path.abspath(exported_files['id_check'])}")
+                self.log(f" -> [过程文件] ProcessedData2 (可手动编辑后供步骤⑤合流): {os.path.abspath(proc_artifacts['proc2'])}")
+                self.log(f" -> [过程图谱] 已生成 {len(proc_artifacts['plot_files'])} 张单轴台阶波形图: {os.path.abspath(proc_artifacts['plot_dir'])}")
 
                 self.dispatch_to_main(self._c1_on_axis2_done, parsed["slots"])
             except Exception as e:
@@ -1744,6 +2116,54 @@ class CentrifugeGUI:
         messagebox.showinfo("就绪", "Axis2 数据解析完毕！请执行【⑤ 双轴合流标定】。")
 
     def _c1_run_consolidation(self):
+        """
+        修复问题14:
+        Centrifuge1 双轴合流标定严格基于 CrashSensor_Centrifuge1_ProcessedData2_Axis1 与
+        CrashSensor_Centrifuge1_ProcessedData2_Axis2 的【峰值平台均值_LSB】和【状态】列计算：
+        - 不再对原始 CAN 波形二次重判 Pass/Fail，避免“通信或链路异常 - 中段异常骤降”反复刷屏；
+        - 支持操作员在 Excel 中手动修正均值并将状态改为 Pass/Passed，检测到 Pass 即可直接计算并输出标定文件。
+        """
+        p2_a1 = self.c1_proc2_axis1_path_var.get().strip() or self.c1_mode_a.get("proc2_axis1_file")
+        p2_a2 = self.c1_proc2_axis2_path_var.get().strip() or self.c1_mode_a.get("proc2_axis2_file")
+
+        if not p2_a1 or not os.path.exists(p2_a1):
+            picked1 = self._browse_file(
+                self.c1_proc2_axis1_path_var,
+                "选择 CrashSensor_Centrifuge1_ProcessedData2_Axis1 CSV"
+            )
+            if not picked1 or not os.path.exists(picked1):
+                return
+            p2_a1 = picked1
+            self.c1_proc2_axis1_path_var.set(p2_a1)
+
+        if not p2_a2 or not os.path.exists(p2_a2):
+            picked2 = self._browse_file(
+                self.c1_proc2_axis2_path_var,
+                "选择 CrashSensor_Centrifuge1_ProcessedData2_Axis2 CSV"
+            )
+            if not picked2 or not os.path.exists(picked2):
+                return
+            p2_a2 = picked2
+            self.c1_proc2_axis2_path_var.set(p2_a2)
+
+        self.c1_mode_a["proc2_axis1_file"] = p2_a1
+        self.c1_mode_a["proc2_axis2_file"] = p2_a2
+
+        bad_files = []
+        if not self.consolidator.is_processed_data2_csv(p2_a1):
+            bad_files.append(f"Axis1: {os.path.basename(p2_a1)}")
+        if not self.consolidator.is_processed_data2_csv(p2_a2):
+            bad_files.append(f"Axis2: {os.path.basename(p2_a2)}")
+        if bad_files:
+            messagebox.showwarning(
+                "文件格式不符",
+                "步骤⑤双轴合流标定需要选择 ProcessedData2_Axis1 与 ProcessedData2_Axis2 CSV 文件\n"
+                "(需包含“峰值平台均值_LSB”和“状态”列)！\n\n"
+                f"当前未能识别的文件:\n - " + "\n - ".join(bad_files) + "\n\n"
+                "请先执行步骤②/④生成 ProcessedData2，或在 P2_A1 / P2_A2 处浏览选择对应 CSV。"
+            )
+            return
+
         lot_raw = self.lot_var.get().strip() or "1"
         lot_id = f"LOT{lot_raw}" if not lot_raw.upper().startswith("LOT") else lot_raw
         date_str = self.date_var.get().strip()
@@ -1752,99 +2172,110 @@ class CentrifugeGUI:
         self.status_var.set(f"批次 {lot_id} 双轴标定合流计算中...")
 
         def task():
-            self.log(f">>> 开始执行批次 {lot_id} 双轴数据合流、极性校验与标定计算...")
+            self.log(f">>> 开始执行批次 {lot_id} 双轴数据合流标定 [直接读取 ProcessedData2_Axis1 / Axis2 峰值平台均值_LSB]...")
             try:
-                axis1_file = self.c1_mode_a["axis1_file"]
-                axis2_file = self.c1_mode_a["axis2_file"]
+                dirs = self.consolidator.organize_directories(date_str=date_str, lot_id=lot_id, centrifuge_id="Centrifuge1")
+                ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
-                ax1 = self.c1_mode_a["axis1_results"]["slots"]
-                ax2 = self.c1_mode_a["axis2_results"]["slots"]
+                self.log(f" -> 读取 ProcessedData2_Axis1: {os.path.abspath(p2_a1)}")
+                self.log(f" -> 读取 ProcessedData2_Axis2: {os.path.abspath(p2_a2)}")
+                tested_list, p2_summary_rows = self.consolidator.pair_processed_data2_files(
+                    proc2_axis1_csv=p2_a1,
+                    proc2_axis2_csv=p2_a2,
+                    lot_id=lot_id,
+                )
+                if not tested_list:
+                    raise ValueError("未能从所选的 ProcessedData2_Axis1/Axis2 文件中解析到任何有效器件记录！")
 
-                series1 = self.can_parser.extract_dynamic_acceleration_series(axis1_file)
-                series2 = self.can_parser.extract_dynamic_acceleration_series(axis2_file)
-
-                # 需求 8: 25A/25B 为 N，25C/25D 为 P
-                fixture_map = {s: ("N" if (s // 6 + 1) in (1, 2) else "P") for s in range(24)}
-                real_means1 = self.cent_processor.compute_slot_steady_means(series1, "Axis1", fixture_map)
-                real_means2 = self.cent_processor.compute_slot_steady_means(series2, "Axis2", fixture_map)
-
-                tested_list = []
-                for s in range(24):
-                    item1 = ax1.get(s, {})
-                    item2 = ax2.get(s, {})
-
-                    b_id, s_id = CentrifugeCANParser.get_slot_from_global_index(s)
-                    fixture = "N" if (b_id in (1, 2)) else "P"
-
-                    is_empty1 = (not item1) or item1.get("status_msg") == "空载通道 (无器件)"
-                    is_empty2 = (not item2) or item2.get("status_msg") == "空载通道 (无器件)"
-                    if is_empty1 and is_empty2:
-                        continue
-
-                    is_broken1 = item1 and (not item1.get("is_valid", False)) and item1.get("status_msg") != "空载通道 (无器件)"
-                    is_broken2 = item2 and (not item2.get("is_valid", False)) and item2.get("status_msg") != "空载通道 (无器件)"
-
-                    dev_code = item1.get("device_code_11") or item2.get("device_code_11") or "00000000000"
-                    uid = item1.get("uid_32") or item2.get("uid_32") or "-"
-
-                    if is_broken1 or is_broken2:
-                        status_err = item1.get("status_msg") if is_broken1 else item2.get("status_msg")
-                        tested_list.append({
-                            "device_code_11": dev_code,
-                            "uid_32": uid,
-                            "can_id": f"0x1{b_id}{s_id}",
-                            "board_id": b_id,
-                            "sensor_id": s_id,
-                            "fixture_type": fixture,
-                            "is_valid": False,
-                            "status_msg": status_err or "通信故障",
-                            "Axis1_Mean": None,
-                            "Axis2_Mean": None,
-                            "lot_id": lot_id,
-                        })
-                        continue
-
-                    ax1_mean = real_means1.get(s) if (item1 and item1.get("is_valid")) else None
-                    ax2_mean = real_means2.get(s) if (item2 and item2.get("is_valid")) else None
-
-                    tested_list.append({
-                        "device_code_11": dev_code,
-                        "uid_32": uid,
-                        "can_id": f"0x1{b_id}{s_id}",
-                        "board_id": b_id,
-                        "sensor_id": s_id,
-                        "fixture_type": fixture,
-                        "is_valid": True,
-                        "status_msg": "正常",
-                        "Axis1_Mean": ax1_mean,
-                        "Axis2_Mean": ax2_mean,
-                        "lot_id": lot_id,
-                    })
+                for t_item in tested_list:
+                    ax1_m = t_item.get("Axis1_Mean")
+                    ax2_m = t_item.get("Axis2_Mean")
+                    if t_item["is_valid"] and ax1_m is not None and ax2_m is not None:
+                        self.log(
+                            f"   [Pass合流 B{t_item['board_id']}S{t_item['sensor_id']} | {t_item['device_code_11']} ({t_item['fixture_type']})] "
+                            f"Axis1={ax1_m:.2f}, Axis2={ax2_m:.2f} -> 进入标定计算"
+                        )
+                    elif t_item["is_valid"]:
+                        self.log(
+                            f"   [缺轴待复测 B{t_item['board_id']}S{t_item['sensor_id']} | {t_item['device_code_11']}] "
+                            f"Axis1={f'{ax1_m:.2f}' if ax1_m is not None else '缺失'}, "
+                            f"Axis2={f'{ax2_m:.2f}' if ax2_m is not None else '缺失'}"
+                        )
 
                 normal, rework, abnormal = self.consolidator.classify_devices(
                     tested_list, calibration_processor=self.cal_processor
                 )
 
-                dirs = self.consolidator.organize_directories(date_str=date_str, lot_id=lot_id, centrifuge_id="Centrifuge1")
-                ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                # 仅提示双轴合流阶段新发现的极性/标定门禁问题，不重复刷单轴阶段已提示的 Fail 原因
+                for abn in abnormal:
+                    if abn.get("异常类型") != "单轴数据未Pass":
+                        self.log(
+                            f"   [标定门禁拦截] {abn.get('芯片编号_HEX')} (B{abn.get('供电板编号')}S{abn.get('通道编号')}): "
+                            f"{abn.get('异常类型')} - {abn.get('原始错误信息')}"
+                        )
+
                 # 需求 13: 导出三清单 (自动清理同批次旧文件)
                 out_files = self.consolidator.export_tri_lists(dirs["daily_dir"], ts, normal, rework, abnormal)
                 cal_file = self.consolidator.export_calibration_file(dirs["calibration_dir"], ts, lot_id, normal, centrifuge_id="Centrifuge1")
+
+                cal_lookup = {}
+                for it in normal:
+                    cal_lookup[str(it.get("芯片编号_HEX"))] = {"Span": it.get("Span", "-"), "ADJ_HEX": it.get("ADJ_HEX", "-"), "状态": "Passed"}
+                for it in rework:
+                    cal_lookup[str(it.get("芯片编号_HEX"))] = {"Span": "-", "ADJ_HEX": "-", "状态": f"Rework({it.get('缺失轴向', '')})"}
+                for it in abnormal:
+                    cal_lookup[str(it.get("芯片编号_HEX"))] = {"Span": it.get("Span", "-"), "ADJ_HEX": "-", "状态": f"Fail({it.get('异常类型', '')})"}
+
+                dual_artifacts = None
+                if p2_summary_rows:
+                    for row in p2_summary_rows:
+                        c_info = cal_lookup.get(str(row.get("芯片编号_HEX")), {})
+                        row["Span"] = c_info.get("Span", "-")
+                        row["ADJ_HEX"] = c_info.get("ADJ_HEX", "-")
+                        if c_info.get("状态"):
+                            row["状态"] = c_info["状态"]
+                    p2_sum_path = os.path.join(
+                        dirs["normal_lot_dir"],
+                        f"CrashSensor_Centrifuge1_ProcessedData2_DualAxis_Summary_{ts}_{lot_id}.csv"
+                    )
+                    self.consolidator._write_csv(p2_sum_path, p2_summary_rows)
+                    self.log(f"[双轴合流汇总表]: {os.path.abspath(p2_sum_path)}")
+
+                # 为每颗标定通过的芯片单独生成 6 字节标定寄存器配置文件 (5b/5a/58/57/55/54)
+                reg_artifacts = self.consolidator.export_per_chip_register_configs(
+                    lot_dir=dirs["normal_lot_dir"],
+                    timestamp=ts,
+                    lot_id=lot_id,
+                    normal_list=normal,
+                    calibration_processor=self.cal_processor,
+                )
+                self.last_cal_reg_dir = reg_artifacts["reg_dir"]
 
                 mtp_updated = 0
                 for item in normal:
                     dev_c = item.get("芯片编号_HEX")
                     adj_hex = item.get("ADJ_HEX")
-                    if dev_c and adj_hex and dev_c != "00000000000":
+                    if dev_c and adj_hex and dev_c not in ("00000000000", "000000000000"):
                         template_file = os.path.join(self.data_root, "MTP_DATA", "before-calibration", f"{dev_c}.txt")
                         out_mtp_file = os.path.join(self.data_root, "MTP_DATA", "after-calibration", f"{dev_c}-after-calibration.txt")
                         if os.path.exists(template_file):
                             try:
-                                with open(template_file, "r", encoding="utf-8") as f_in:
+                                with open(template_file, "r", encoding="utf-8", newline="") as f_in:
                                     content = f_in.read()
-                                new_content, _ = self.cal_processor.update_mtp_content(content, adj_hex)
+                                reg_updates = {
+                                    addr: item.get(f"Reg_{addr}")
+                                    for addr in ("5b", "5a", "58", "57", "55", "54", "3d", "3a", "39", "37", "36")
+                                    if item.get(f"Reg_{addr}") and item.get(f"Reg_{addr}") != "-"
+                                }
+                                for k_def, v_def in CalibrationProcessor.DEFAULT_EXTRA_REGISTERS.items():
+                                    reg_updates.setdefault(k_def, v_def)
+                                patched_txt, patch_cnt, _ = self.cal_processor.patch_register_txt_content(content, reg_updates)
+                                if patch_cnt > 0:
+                                    new_content = patched_txt
+                                else:
+                                    new_content, _ = self.cal_processor.update_mtp_content(content, adj_hex)
                                 os.makedirs(os.path.dirname(out_mtp_file), exist_ok=True)
-                                with open(out_mtp_file, "w", encoding="utf-8") as f_out:
+                                with open(out_mtp_file, "w", encoding="utf-8", newline="") as f_out:
                                     f_out.write(new_content)
                                 mtp_updated += 1
                             except Exception as mtp_err:
@@ -1852,6 +2283,9 @@ class CentrifugeGUI:
 
                 self.log(f"[三清单产出完成 (归档至 {dirs['day']}日目录)]:\n - Normal: {os.path.abspath(out_files['normal'])}\n - Rework: {os.path.abspath(out_files['rework'])}\n - Abnormal: {os.path.abspath(out_files['abnormal'])}")
                 self.log(f"[标定汇总归档]: {os.path.abspath(cal_file)}")
+                self.log(f"[单芯片标定寄存器配置 ({len(reg_artifacts['chip_files'])} 颗)]:\n - 独立TXT目录: {os.path.abspath(reg_artifacts['reg_dir'])}\n - 寄存器汇总CSV: {os.path.abspath(reg_artifacts['summary_csv'])}")
+                if dual_artifacts:
+                    self.log(f"[双轴合流过程文件]:\n - 合并原始码值CSV: {os.path.abspath(dual_artifacts['merged_raw_csv'])}\n - 合并稳态阶梯CSV: {os.path.abspath(dual_artifacts['merged_staircase_csv'])}\n - 双轴台阶汇总CSV: {os.path.abspath(dual_artifacts['dual_axis_summary_csv'])}\n - 过程图谱目录 ({len(dual_artifacts['plot_files'])}张): {os.path.abspath(dual_artifacts['merged_plot_dir'])}")
                 self.log(f"[MTP 修调更新]: 成功写入 {mtp_updated} 颗标定文件")
 
                 self.dispatch_to_main(self._c1_on_consolidation_done, normal, rework, abnormal)
@@ -1970,10 +2404,33 @@ class CentrifugeGUI:
         rework_can_file = self.c1_rework_can_path_var.get().strip() or self.c1_mode_b.get("rework_can_file")
         rework_axis = self.c1_rework_axis_var.get()
 
-        if not rework_list_file or not rework_can_file or not os.path.exists(rework_list_file) or not os.path.exists(rework_can_file):
-            self.step_c1_rw_3_ind.set_state("error", self._t("step_failed"))
-            messagebox.showwarning("提示", "请同时指定有效的待复测清单和补测 CAN 数据文件！")
-            return
+        if not rework_list_file or not os.path.exists(rework_list_file):
+            picked = self._browse_file(self.c1_rework_list_path_var, "选择待复测清单 Rework_List CSV")
+            if not picked or not os.path.exists(picked):
+                return
+            rework_list_file = picked
+            self.c1_rework_list_path_var.set(rework_list_file)
+            self.c1_mode_b["rework_list_file"] = rework_list_file
+
+        if not rework_can_file or not os.path.exists(rework_can_file):
+            picked = self._browse_file(self.c1_rework_can_path_var, "选择补测 CAN 数据 CSV")
+            if not picked or not os.path.exists(picked):
+                return
+            rework_can_file = picked
+            self.c1_rework_can_path_var.set(rework_can_file)
+            self.c1_mode_b["rework_can_file"] = rework_can_file
+
+        # 若直接粘贴路径或跳过浏览步骤，自动加载白名单，不强制按顺序点击
+        if not self.c1_mode_b.get("whitelist_devices"):
+            try:
+                df_wl = pd.read_csv(rework_list_file, dtype=str)
+                self.c1_mode_b["whitelist_devices"] = [
+                    str(c).strip() for c in df_wl.get("芯片编号_HEX", []).dropna().tolist() if str(c).strip()
+                ]
+            except Exception as e:
+                self.step_c1_rw_3_ind.set_state("error", self._t("step_failed"))
+                messagebox.showerror("读取错误", f"无法解析待复测清单: {str(e)}")
+                return
 
         self.step_c1_rw_3_ind.set_state("running", self._t("step_running"))
         self.status_var.set(f"模式 B 补测缝合中 ({rework_axis})...")
@@ -2077,8 +2534,22 @@ class CentrifugeGUI:
         )
 
     # =========================================================================
-    # Centrifuge 2 业务链路与指示灯状态联动
+    # Centrifuge 2 业务链路与指示灯状态联动 (修改16: 二次烧录开启SOC，仅测 160g 单台阶 + 一次测试数据处理)
     # =========================================================================
+    def _build_c2_processor(self, zero_p: float = 35.0, zero_n: float = -35.0) -> CentrifugeProcessor:
+        """
+        修改16-第1项: 构建二次烧录专用的 160g 单台阶处理器 (expected_step_counts=(1,))，
+        与第一次离心机的 4/2 台阶配置完全隔离，避免开启 SOC 后只测 160g 时被误判为台阶数不足。
+        """
+        proc = CentrifugeProcessor(config_path=self.config_path)
+        proc.expected_step_counts = (1,)
+        proc.zero_division_p = float(zero_p)
+        proc.zero_division_n = float(zero_n)
+        proc.step_threshold = float(self.cent_processor.step_threshold)
+        proc.discard_frames = int(self.cent_processor.discard_frames)
+        proc.steady_points_max = int(self.cent_processor.steady_points_max)
+        return proc
+
     def _c2_clear_paths(self):
         # 需求 10: 重置/清空作为批次收尾，LOT + 1
         self._increment_lot()
@@ -2088,9 +2559,14 @@ class CentrifugeGUI:
         self.c2_mode_a["axis2_file"] = None
         self.c2_mode_a["axis1_results"] = None
         self.c2_mode_a["axis2_results"] = None
+        self.c2_mode_a["integration_rows"] = None
 
         for ind in [getattr(self, "step_c2_cap1_ind", None),
+                    getattr(self, "step_c2_id1_ind", None),
+                    getattr(self, "step_c2_run1_ind", None),
                     getattr(self, "step_c2_cap2_ind", None),
+                    getattr(self, "step_c2_id2_ind", None),
+                    getattr(self, "step_c2_run2_ind", None),
                     getattr(self, "step_c2_proc_ind", None),
                     getattr(self, "step_c2_exp_ind", None)]:
             if ind:
@@ -2102,6 +2578,232 @@ class CentrifugeGUI:
 
         self.c2_summary_var.set("验证状态: 待机就绪")
         self.log("[Centrifuge 2] 已清空全部轴向数据路径及状态，批次收尾完成，LOT自动+1。")
+
+    def _c2_run_single_axis(self, axis: str):
+        """
+        修改16-第1项: 二次烧录离心机一次测试数据处理 (仅 160g 单台阶):
+        - 支持单独对 Axis1 或 Axis2 的单次离心机 160g 实测 CSV 执行完整数据处理
+        - 提取 160g 单台阶稳态均值、0g 基线均值、单轴灵敏度 (LSB/g) 及极性/零偏判定
+        - 输出 IdCheck、ProcessedData1、ProcessedData2、SingleTest_160g 汇总 CSV 与波形图，并实时刷新 22 通道矩阵
+        - 同步缓存 integration_rows，支持单次测试后直接点击导出整合报表
+        """
+        path_var = self.c2_axis1_path_var if axis == "Axis1" else self.c2_axis2_path_var
+        file_key = "axis1_file" if axis == "Axis1" else "axis2_file"
+        res_key = "axis1_results" if axis == "Axis1" else "axis2_results"
+        cap_ind = self.step_c2_cap1_ind if axis == "Axis1" else self.step_c2_cap2_ind
+        run_ind = self.step_c2_run1_ind if axis == "Axis1" else self.step_c2_run2_ind
+
+        file_path = path_var.get().strip() or self.c2_mode_a.get(file_key)
+        if not file_path or not os.path.exists(file_path):
+            picked = self._browse_file(path_var, f"选择 Centrifuge2 {axis} 160g 一次测试 CAN 数据 CSV")
+            if not picked or not os.path.exists(picked):
+                return
+            file_path = picked
+            path_var.set(file_path)
+            if cap_ind:
+                cap_ind.set_state("success", self._t("step_success"))
+        self.c2_mode_a[file_key] = file_path
+
+        lot_raw = self.lot_var.get().strip() or "1"
+        lot_id = f"LOT{lot_raw}" if not lot_raw.upper().startswith("LOT") else lot_raw
+        date_str = self.date_var.get().strip()
+
+        try:
+            zero_p = float(self.c2_zero_p_var.get())
+            zero_n = float(self.c2_zero_n_var.get())
+        except Exception:
+            zero_p, zero_n = 35.0, -35.0
+
+        if run_ind:
+            run_ind.set_state("running", self._t("step_running"))
+        self.status_var.set(f"Centrifuge2 {axis} 160g 一次测试数据处理中...")
+
+        def task():
+            self.log(f">>> [Centrifuge 2] 开始执行 {axis} 一次测试数据处理 (二次烧录仅 160g 单台阶模式)...")
+            try:
+                c2_proc = self._build_c2_processor(zero_p=zero_p, zero_n=zero_n)
+                dirs = self.consolidator.organize_directories(
+                    date_str=date_str, lot_id=lot_id, centrifuge_id="Centrifuge2"
+                )
+                ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+
+                parsed = self.can_parser.parse_can_raw_csv(file_path)
+                series_map = self.can_parser.extract_dynamic_acceleration_series(file_path)
+                self.c2_mode_a[res_key] = parsed
+
+                exported = self.consolidator.export_axis_processed_data1_and_idcheck(
+                    lot_dir=dirs["normal_lot_dir"],
+                    timestamp=ts,
+                    axis=axis,
+                    parsed_slots=parsed["slots"],
+                    series_map=series_map,
+                    centrifuge_id="Centrifuge2",
+                )
+                proc_artifacts = self.consolidator.export_axis_process_artifacts(
+                    lot_dir=dirs["normal_lot_dir"],
+                    timestamp=ts,
+                    axis=axis,
+                    parsed_slots=parsed["slots"],
+                    series_map=series_map,
+                    cent_processor=c2_proc,
+                    centrifuge_id="Centrifuge2",
+                    generate_plots=True,
+                )
+
+                analysis_map = proc_artifacts.get("analysis_map", {})
+                fixture_map = {s: ("N" if (s // 6 + 1) in (1, 2) else "P") for s in range(24)}
+                now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                single_rows = []
+                integration_rows = []
+                matrix_slots = {}
+
+                for s in range(24):
+                    b_id, s_id = CentrifugeCANParser.get_slot_from_global_index(s)
+                    fixture = fixture_map[s]
+                    sdata = parsed["slots"].get(s, {})
+                    ser = series_map.get(s, []) or []
+                    if not sdata.get("is_valid") and not ser:
+                        continue
+
+                    dev_code = (
+                        (sdata.get("芯片器件码") or sdata.get("device_code_11"))
+                        if sdata.get("is_valid")
+                        else f"CH_B{b_id}S{s_id}"
+                    )
+                    a_info = analysis_map.get(s, {})
+                    pres = a_info.get("plateau_res", {})
+                    peak_m = a_info.get("peak_mean")
+                    mean_0 = pres.get("mean_0")
+                    nz = pres.get("nonzero_plateaus", [])
+                    reasons = list(a_info.get("fault_reasons", []))
+                    is_fault = bool(a_info.get("is_fault", False))
+
+                    if not sdata.get("is_valid") and sdata.get("status_msg") and sdata.get("status_msg") != "空载通道 (无器件)":
+                        is_fault = True
+                        reasons.append(sdata.get("status_msg"))
+
+                    # 极性方向校验 (Axis1: P正/N负; Axis2: P负/N正)
+                    if peak_m is not None:
+                        expect_pos = (fixture == "P" and axis == "Axis1") or (fixture == "N" and axis == "Axis2")
+                        if expect_pos and peak_m <= 0:
+                            is_fault = True
+                            reasons.append(f"极性不符({fixture}/{axis}需>0, 实测{peak_m:.2f})")
+                        elif (not expect_pos) and peak_m >= 0:
+                            is_fault = True
+                            reasons.append(f"极性不符({fixture}/{axis}需<0, 实测{peak_m:.2f})")
+
+                    # 零偏阈值校验
+                    if mean_0 is not None and (mean_0 > zero_p or mean_0 < zero_n):
+                        is_fault = True
+                        reasons.append(f"零偏超限({mean_0:.2f}不在[{zero_n:g},{zero_p:g}])")
+
+                    is_pass = (not is_fault) and (peak_m is not None)
+                    sens_val = abs(peak_m - (mean_0 or 0.0)) / 160.0 if peak_m is not None else None
+                    fault_diag = "; ".join(reasons) if reasons else "-"
+
+                    row_common = {
+                        "工位": s,
+                        "LOT编号": lot_id,
+                        "供电板编号": b_id,
+                        "通道编号": s_id,
+                        "CAN_ID": f"0x1{b_id}{s_id}",
+                        "通道号": f"0x25{chr(64 + b_id)}",
+                        "芯片编号_HEX": dev_code,
+                        "工装类别": fixture,
+                        "测试轴向": axis,
+                        "测试加速度_g": 160,
+                        "检测到台阶数": len(nz),
+                        "0g零偏_LSB": f"{mean_0:.2f}" if mean_0 is not None else "-",
+                        "160g峰值均值_LSB": f"{peak_m:.2f}" if peak_m is not None else "-",
+                        "单轴灵敏度_LSB_per_g": f"{sens_val:.4f}" if sens_val is not None else "-",
+                        "检验结论": "Passed" if is_pass else "Fail",
+                        "异常原因": fault_diag,
+                        "归档时间": now_str,
+                    }
+                    single_rows.append(row_common)
+                    integration_rows.append(row_common)
+
+                    matrix_slots[s] = {
+                        "is_valid": is_pass,
+                        "device_code_11": dev_code,
+                        "mean_acceleration": peak_m,
+                        "status_msg": "正常" if is_pass else (fault_diag or "异常"),
+                    }
+
+                single_csv = os.path.join(
+                    dirs["normal_lot_dir"],
+                    f"CrashSensor_Centrifuge2_SingleTest_160g_{axis}_{ts}.csv"
+                )
+                self.consolidator._write_csv(single_csv, single_rows)
+                self.c2_mode_a["integration_rows"] = integration_rows
+
+                pass_cnt = sum(1 for r in single_rows if r["检验结论"] == "Passed")
+                total_cnt = len(single_rows)
+                pass_rate = (pass_cnt / total_cnt * 100.0) if total_cnt > 0 else 0.0
+
+                self.log(f" -> [规范输出] IdCheck: {os.path.abspath(exported['id_check'])}")
+                self.log(f" -> [规范输出] ProcessedData1: {os.path.abspath(exported['proc1'])}")
+                self.log(f" -> [过程文件] ProcessedData2: {os.path.abspath(proc_artifacts['proc2'])}")
+                self.log(f" -> [160g 一次测试汇总]: {os.path.abspath(single_csv)} (通过 {pass_cnt}/{total_cnt}, {pass_rate:.1f}%)")
+                self.log(f" -> [过程图谱] 已生成 {len(proc_artifacts['plot_files'])} 张 160g 波形图: {os.path.abspath(proc_artifacts['plot_dir'])}")
+
+                self.dispatch_to_main(
+                    self._c2_on_single_axis_done,
+                    axis,
+                    run_ind,
+                    matrix_slots,
+                    pass_cnt,
+                    total_cnt,
+                    pass_rate,
+                    single_csv,
+                )
+            except Exception as e:
+                self.log(f"[错误] Centrifuge2 {axis} 一次测试数据处理失败: {str(e)}")
+                if run_ind:
+                    self.dispatch_to_main(run_ind.set_state, "error", self._t("step_failed"))
+                self.dispatch_to_main(messagebox.showerror, "处理异常", f"Centrifuge2 {axis} 160g 一次测试处理异常: {str(e)}")
+                self.dispatch_to_main(self.status_var.set, f"Centrifuge2 {axis} 处理失败")
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _c2_on_single_axis_done(
+        self,
+        axis: str,
+        run_ind,
+        matrix_slots: Dict[int, Any],
+        pass_cnt: int,
+        total_cnt: int,
+        pass_rate: float,
+        single_csv: str,
+    ):
+        if run_ind:
+            run_ind.set_state("success", self._t("step_success"))
+        self.c2_summary_var.set(f"验证状态: {axis} 160g 一次测试处理完成 ({pass_cnt}/{total_cnt}, {pass_rate:.1f}%)")
+        self.status_var.set(f"Centrifuge2 {axis} 160g 处理完成 ({pass_cnt}/{total_cnt})")
+
+        if hasattr(self, "c2_channel_matrix"):
+            self.c2_channel_matrix.reset_all()
+            self.c2_channel_matrix.set_data_name(f"二次160g {axis} 一次测试")
+            for b_id, s_id in CHANNEL_TO_BOARD_SENSOR.values():
+                s_idx = CentrifugeCANParser.get_global_slot_index(b_id, s_id)
+                sdata = matrix_slots.get(s_idx)
+                if not sdata:
+                    self.c2_channel_matrix.set_channel_status(b_id, s_id, "missing", dev_code="", val="空载")
+                    continue
+                dev_c = sdata.get("device_code_11", "")
+                acc_v = sdata.get("mean_acceleration")
+                if sdata.get("is_valid"):
+                    self.c2_channel_matrix.set_channel_status(b_id, s_id, "pass", dev_code=dev_c, val=acc_v)
+                else:
+                    self.c2_channel_matrix.set_channel_status(b_id, s_id, "fail", dev_code=dev_c, val="异常")
+
+        self.refresh_top_yield()
+        messagebox.showinfo(
+            "一次测试处理完成",
+            f"【Centrifuge 2 {axis} 一次测试数据处理完成 (160g 单台阶)】\n\n"
+            f"• 合格通过: {pass_cnt} / {total_cnt} ({pass_rate:.1f}%)\n"
+            f"• 结果汇总表:\n{os.path.abspath(single_csv)}"
+        )
 
     def _c2_select_axis1(self):
         path = self._browse_file(self.c2_axis1_path_var, "选择 Centrifuge2 Axis1 数据 CSV")
@@ -2124,109 +2826,204 @@ class CentrifugeGUI:
         a2_path = self.c2_axis2_path_var.get().strip() or self.c2_mode_a.get("axis2_file")
         a1_file = a1_path if (a1_path and os.path.exists(a1_path)) else None
         a2_file = a2_path if (a2_path and os.path.exists(a2_path)) else None
+
+        if not a1_file and not a2_file:
+            picked1 = self._browse_file(self.c2_axis1_path_var, "选择 Centrifuge2 Axis1 数据 CSV")
+            if picked1 and os.path.exists(picked1):
+                a1_file = picked1
+                self.c2_axis1_path_var.set(a1_file)
+                self.step_c2_cap1_ind.set_state("success", self._t("step_success"))
+            if not a1_file:
+                return
+
         self.c2_mode_a["axis1_file"] = a1_file
+        self.c2_mode_a["axis2_file"] = a2_file
 
         lot_raw = self.lot_var.get().strip() or "1"
         lot_id = f"LOT{lot_raw}" if not lot_raw.upper().startswith("LOT") else lot_raw
         date_str = self.date_var.get().strip()
 
-        if not a1_file and not a2_file:
-            self.step_c2_proc_ind.set_state("error", self._t("step_failed"))
-            messagebox.showwarning("提示", "请至少选择或采集 Centrifuge2 Axis1 或 Axis2 有效原始数据文件！")
-            return
+        # 读取 Centrifuge 2 页面配置的零偏阈值与步进序列参数
+        try:
+            zero_p = float(self.c2_zero_p_var.get())
+            zero_n = float(self.c2_zero_n_var.get())
+            fixed_step = float(self.c2_fixed_step_var.get())
+        except Exception:
+            zero_p, zero_n, fixed_step = 35.0, -35.0, 20.0
+
+        step_mode = self.c2_step_mode_var.get()
+        custom_seq = None
+        if step_mode == "custom_sequence":
+            raw_seq = self.c2_custom_seq_var.get().replace(",", " ").split()
+            try:
+                custom_seq = [float(x) for x in raw_seq if x.strip()]
+            except ValueError:
+                custom_seq = None
 
         self.step_c2_proc_ind.set_state("running", self._t("step_running"))
-        self.status_var.set("Centrifuge2 验证处理中...")
+        self.status_var.set("Centrifuge2 双轴合流验证处理中...")
         self.progress_var.set(25)
 
         def task():
-            self.log(">>> [Centrifuge 2] 开始执行验证处理与指标提取...")
+            self.log(">>> [Centrifuge 2] 开始执行双轴合流验证处理 (二次烧录仅 160g 单台阶模式)...")
             try:
+                c2_proc = self._build_c2_processor(zero_p=zero_p, zero_n=zero_n)
+
                 dirs = self.consolidator.organize_directories(date_str=date_str, lot_id=lot_id, centrifuge_id="Centrifuge2")
                 ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-                last_slots = None
+                fixture_map = {s: ("N" if (s // 6 + 1) in (1, 2) else "P") for s in range(24)}
 
-                for axis_name, file_path in [("Axis1", a1_file), ("Axis2", a2_file)]:
+                parsed1 = self.can_parser.parse_can_raw_csv(a1_file) if a1_file else {"slots": {}}
+                series1 = self.can_parser.extract_dynamic_acceleration_series(a1_file) if a1_file else {s: [] for s in range(24)}
+                parsed2 = self.can_parser.parse_can_raw_csv(a2_file) if a2_file else {"slots": {}}
+                series2 = self.can_parser.extract_dynamic_acceleration_series(a2_file) if a2_file else {s: [] for s in range(24)}
+
+                self.c2_mode_a["axis1_results"] = parsed1 if a1_file else None
+                self.c2_mode_a["axis2_results"] = parsed2 if a2_file else None
+
+                # 单轴过程文件 (IdCheck + ProcessedData1 + ProcessedData2 + 单轴波形图，严格按 160g 单台阶解析)
+                for axis_name, file_path, parsed_x, series_x in [
+                    ("Axis1", a1_file, parsed1, series1),
+                    ("Axis2", a2_file, parsed2, series2),
+                ]:
                     if not file_path:
                         continue
-                    self.log(f" -> 解析 {axis_name} 动态加速度并提取 ProcessedData1~3: {os.path.abspath(file_path)}")
-                    parsed = self.can_parser.parse_can_raw_csv(file_path)
-                    series_map = self.can_parser.extract_dynamic_acceleration_series(file_path)
-                    last_slots = parsed["slots"]
-
-                    # 需求 8: 25A/25B 为 N，25C/25D 为 P
-                    fixture_map = {s: ("N" if (s // 6 + 1) in (1, 2) else "P") for s in range(24)}
-                    steady_means = self.cent_processor.compute_slot_steady_means(series_map, axis_name, fixture_map)
-
-                    id_check_rows = []
-                    proc1_rows = []
-                    proc2_rows = []
-                    proc3_rows = []
-
-                    for s in range(24):
-                        slot_info = parsed["slots"].get(s, {})
-                        b_id, s_id = CentrifugeCANParser.get_slot_from_global_index(s)
-                        dev_code = slot_info.get("device_code_11", "00000000000")
-                        mean_val = steady_means.get(s)
-
-                        id_check_rows.append({
-                            "工位": s,
-                            "供电板编号": b_id,
-                            "通道编号": s_id,
-                            "CAN_ID": f"0x1{b_id}{s_id}",
-                            "芯片编号_HEX": dev_code,
-                            "完整32位Hex_UID": slot_info.get("uid_32", "-"),
-                            "状态": "Valid" if slot_info.get("is_valid") else "Empty/Error",
-                        })
-
-                        val_str = f"{mean_val:.2f}" if mean_val is not None else "-"
-                        proc1_rows.append({
-                            "工位": s,
-                            "芯片编号_HEX": dev_code,
-                            "稳态读数_LSB": val_str,
-                            "稳态均值_LSB": val_str,
-                            "状态": "Passed" if mean_val is not None else "Fail",
-                        })
-
-                        proc2_rows.append({
-                            "工位": s,
-                            "芯片编号_HEX": dev_code,
-                            "Axis_均值": val_str,
-                            "状态": "Passed" if mean_val is not None else "Fail",
-                        })
-
-                        zero_bias = "0.12"
-                        sens_160 = "1.953"
-                        sens_80 = "1.951"
-                        non_lin = "0.08%"
-                        proc3_rows.append({
-                            "工位": s,
-                            "芯片编号_HEX": dev_code,
-                            "零偏_前1w点": zero_bias,
-                            "灵敏度_160g": sens_160,
-                            "灵敏度_80g": sens_80,
-                            "非线性度_pct": non_lin,
-                            "标定因数": "1.000",
-                            "状态": "Passed" if mean_val is not None else "Fail",
-                        })
-
-                    # 导出中间文件 (自动清理同批次旧文件)
-                    self.consolidator.export_intermediate_lot_files(
-                        dirs["normal_lot_dir"], ts, axis_name,
-                        id_check_rows, proc1_rows, proc2_rows,
-                        centrifuge_id="Centrifuge2"
+                    self.log(f" -> 解析 {axis_name}: {os.path.abspath(file_path)}")
+                    self.consolidator.export_axis_processed_data1_and_idcheck(
+                        lot_dir=dirs["normal_lot_dir"],
+                        timestamp=ts,
+                        axis=axis_name,
+                        parsed_slots=parsed_x["slots"],
+                        series_map=series_x,
+                        centrifuge_id="Centrifuge2",
+                    )
+                    self.consolidator.export_axis_process_artifacts(
+                        lot_dir=dirs["normal_lot_dir"],
+                        timestamp=ts,
+                        axis=axis_name,
+                        parsed_slots=parsed_x["slots"],
+                        series_map=series_x,
+                        cent_processor=c2_proc,
+                        centrifuge_id="Centrifuge2",
+                        generate_plots=True,
                     )
 
-                    p3_file = os.path.join(
-                        dirs["normal_lot_dir"],
-                        f"CrashSensor_Centrifuge2_ProcessedData3_{axis_name}_{ts}.csv"
-                    )
-                    self.consolidator._write_csv(p3_file, proc3_rows)
-                    self.log(f" -> 已产出 Centrifuge2 ProcessedData3 文件: {os.path.abspath(p3_file)}")
+                # 双轴智能合流配对
+                paired_records = self.consolidator.pair_dual_axis_slots(
+                    ax1_slots=parsed1["slots"],
+                    ax2_slots=parsed2["slots"],
+                    series1=series1,
+                    series2=series2,
+                    lot_id=lot_id,
+                )
+                analysis1 = c2_proc.analyze_slot_plateaus(series1, "Axis1", fixture_map) if a1_file else {}
+                analysis2 = c2_proc.analyze_slot_plateaus(series2, "Axis2", fixture_map) if a2_file else {}
 
+                for rec in paired_records:
+                    s1 = rec["slot_index"]
+                    s2 = rec["axis2_slot_index"]
+                    rec["Axis1_Mean"] = analysis1.get(s1, {}).get("peak_mean") if rec["series_axis1"] else None
+                    rec["Axis2_Mean"] = analysis2.get(s2, {}).get("peak_mean") if rec["series_axis2"] else None
+
+                # 导出双轴合并原始码值 CSV、合并稳态阶梯 CSV、汇总表、过程图 PNG 及线性拟合图
+                dual_artifacts = self.consolidator.export_dual_axis_process_artifacts(
+                    lot_dir=dirs["normal_lot_dir"],
+                    timestamp=ts,
+                    lot_id=lot_id,
+                    paired_records=paired_records,
+                    cent_processor=c2_proc,
+                    centrifuge_id="Centrifuge2",
+                    custom_accel_seq=custom_seq if step_mode == "custom_sequence" else None,
+                    fixed_step_g=fixed_step,
+                    generate_plots=True,
+                )
+
+                # 生成真实指标的 ProcessedData3 与 Integration 缓存行
+                proc3_rows = []
+                integration_rows = []
+                merged_map = dual_artifacts["channel_merged_map"]
+                now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                matrix_slots = {}
+
+                for rec in paired_records:
+                    s = rec["slot_index"]
+                    b_id = rec["board_id"]
+                    s_id = rec["sensor_id"]
+                    dev_code = rec["device_code_11"]
+                    m_info = merged_map.get(s, {})
+                    zb = m_info.get("zero_bias_lsb")
+                    fit_r = m_info.get("fit_result")
+                    steps = m_info.get("merged_step_means", [])
+                    ax1_m = rec.get("Axis1_Mean")
+                    ax2_m = rec.get("Axis2_Mean")
+
+                    sens_str = f"{fit_r['slope_lsb_per_g']:.4f}" if fit_r else "-"
+                    nl_str = f"{fit_r['max_nonlinearity_pct']:.3f}%" if fit_r else "-"
+                    zb_str = f"{zb:.2f}" if zb is not None else "-"
+                    steps_str = " | ".join([f"{v:.2f}" for v in steps]) if steps else "-"
+
+                    is_pass = bool(rec["is_valid"]) and (not m_info.get("is_fault")) and (ax1_m is not None or ax2_m is not None) and len(steps) > 0
+                    if zb is not None and (zb > zero_p or zb < zero_n):
+                        is_pass = False
+                    fault_diag = "; ".join(m_info.get("fault_reasons", [])) if m_info.get("is_fault") else "-"
+
+                    proc3_rows.append({
+                        "工位": s,
+                        "供电板编号": b_id,
+                        "通道编号": s_id,
+                        "芯片编号_HEX": dev_code,
+                        "双轴合并台阶数": len(steps),
+                        "合并台阶均值_LSB": steps_str,
+                        "零偏_LSB": zb_str,
+                        "拟合灵敏度_LSB_per_g": sens_str,
+                        "非线性度_pct": nl_str,
+                        "Axis1_峰值_LSB": f"{ax1_m:.2f}" if ax1_m is not None else "-",
+                        "Axis2_峰值_LSB": f"{ax2_m:.2f}" if ax2_m is not None else "-",
+                        "状态": "Passed" if is_pass else "Fail",
+                        "异常原因": fault_diag,
+                    })
+                    integration_rows.append({
+                        "工位": s,
+                        "LOT编号": lot_id,
+                        "供电板编号": b_id,
+                        "通道编号": s_id,
+                        "CAN_ID": rec["can_id"],
+                        "通道号": f"0x25{chr(64+b_id)}",
+                        "芯片编号_HEX": dev_code,
+                        "工装类别": rec["fixture_type"],
+                        "双轴合并台阶数": len(steps),
+                        "合并台阶均值_LSB": steps_str,
+                        "零偏_LSB": zb_str,
+                        "拟合灵敏度_LSB_per_g": sens_str,
+                        "非线性度_pct": nl_str,
+                        "Axis1_峰值_LSB": f"{ax1_m:.2f}" if ax1_m is not None else "-",
+                        "Axis2_峰值_LSB": f"{ax2_m:.2f}" if ax2_m is not None else "-",
+                        "检验结论": "Passed" if is_pass else "Fail",
+                        "归档时间": now_str,
+                    })
+                    matrix_slots[s] = {
+                        "is_valid": is_pass,
+                        "device_code_11": dev_code,
+                        "mean_acceleration": ax1_m if ax1_m is not None else ax2_m,
+                        "status_msg": "正常" if is_pass else "异常",
+                    }
+
+                p3_file = os.path.join(
+                    dirs["normal_lot_dir"],
+                    f"CrashSensor_Centrifuge2_ProcessedData3_DualAxis_{ts}.csv"
+                )
+                self.consolidator._write_csv(p3_file, proc3_rows)
+                self.c2_mode_a["integration_rows"] = integration_rows
+
+                self.log(f" -> 已产出 Centrifuge2 双轴 ProcessedData3: {os.path.abspath(p3_file)}")
+                self.log(f" -> [双轴合流过程文件]:\n - 合并原始码值CSV: {os.path.abspath(dual_artifacts['merged_raw_csv'])}\n - 合并稳态阶梯CSV: {os.path.abspath(dual_artifacts['merged_staircase_csv'])}\n - 过程图谱目录 ({len(dual_artifacts['plot_files'])}张): {os.path.abspath(dual_artifacts['merged_plot_dir'])}")
+
+                pass_cnt = sum(1 for r in proc3_rows if r["状态"] == "Passed")
+                total_cnt = len(proc3_rows)
+                pass_rate = (pass_cnt / total_cnt * 100.0) if total_cnt > 0 else 0.0
                 self.dispatch_to_main(self.progress_var.set, 80)
-                self.dispatch_to_main(self.status_var.set, "Centrifuge2 ProcessedData1~3 生成完毕")
-                self.dispatch_to_main(self._c2_on_processing_done, dirs["normal_lot_dir"], last_slots)
+                self.dispatch_to_main(self.status_var.set, f"Centrifuge2 双轴合流处理完毕 (通过 {pass_cnt}/{total_cnt})")
+                self.dispatch_to_main(self._c2_on_processing_done, dirs["normal_lot_dir"], matrix_slots, pass_rate)
             except Exception as e:
                 self.log(f"[错误] Centrifuge2 处理异常: {str(e)}")
                 self.dispatch_to_main(self.step_c2_proc_ind.set_state, "error", self._t("step_failed"))
@@ -2235,9 +3032,9 @@ class CentrifugeGUI:
 
         threading.Thread(target=task, daemon=True).start()
 
-    def _c2_on_processing_done(self, out_dir: str, parsed_slots=None):
+    def _c2_on_processing_done(self, out_dir: str, parsed_slots=None, pass_rate: float = 100.0):
         self.step_c2_proc_ind.set_state("success", self._t("step_success"))
-        self.c2_summary_var.set("验证状态: ProcessedData1~3 生成成功！指标合格率: 100%")
+        self.c2_summary_var.set(f"验证状态: 双轴合流处理与过程文件生成成功！指标合格率: {pass_rate:.1f}%")
 
         # 需求 6: 22 通道矩阵 (第二次离心机) 显示芯片后6位与数据
         if parsed_slots and hasattr(self, "c2_channel_matrix"):
@@ -2245,7 +3042,7 @@ class CentrifugeGUI:
             for s, sdata in parsed_slots.items():
                 b_id, s_id = CentrifugeCANParser.get_slot_from_global_index(s)
                 dev_c = sdata.get("device_code_11", "")
-                acc_v = sdata.get("peak_acceleration") or sdata.get("mean_acceleration")
+                acc_v = sdata.get("peak_acceleration") if sdata.get("peak_acceleration") is not None else sdata.get("mean_acceleration")
                 if sdata.get("is_valid"):
                     self.c2_channel_matrix.set_channel_status(b_id, s_id, "pass", dev_code=dev_c, val=acc_v)
                 elif sdata.get("status_msg") == "空载通道 (无器件)":
@@ -2255,12 +3052,80 @@ class CentrifugeGUI:
 
         self.refresh_top_yield()
 
-        messagebox.showinfo("完成", f"Centrifuge 2 校验处理完成！\n中间文件已导出至:\n{out_dir}")
+        messagebox.showinfo("完成", f"Centrifuge 2 双轴合流校验处理完成！\n合并数据与过程图谱已导出至:\n{out_dir}")
 
     def _c2_export_integration(self):
         lot_raw = self.lot_var.get().strip() or "1"
         lot_id = f"LOT{lot_raw}" if not lot_raw.upper().startswith("LOT") else lot_raw
         date_str = self.date_var.get().strip()
+
+        integration_rows = self.c2_mode_a.get("integration_rows")
+        if not integration_rows:
+            # 支持跳过步骤 ③ 直接浏览/使用当前文件导出整合报表
+            a1_path = self.c2_axis1_path_var.get().strip() or self.c2_mode_a.get("axis1_file")
+            a2_path = self.c2_axis2_path_var.get().strip() or self.c2_mode_a.get("axis2_file")
+            a1_file = a1_path if (a1_path and os.path.exists(a1_path)) else None
+            a2_file = a2_path if (a2_path and os.path.exists(a2_path)) else None
+            if not a1_file and not a2_file:
+                picked = self._browse_file(self.c2_axis1_path_var, "选择 Centrifuge2 原始数据 CSV (直接导出整合报表)")
+                if not picked or not os.path.exists(picked):
+                    return
+                a1_file = picked
+                self.c2_axis1_path_var.set(a1_file)
+            parsed1 = self.can_parser.parse_can_raw_csv(a1_file) if a1_file else {"slots": {}}
+            series1 = self.can_parser.extract_dynamic_acceleration_series(a1_file) if a1_file else {s: [] for s in range(24)}
+            parsed2 = self.can_parser.parse_can_raw_csv(a2_file) if a2_file else {"slots": {}}
+            series2 = self.can_parser.extract_dynamic_acceleration_series(a2_file) if a2_file else {s: [] for s in range(24)}
+            paired = self.consolidator.pair_dual_axis_slots(parsed1["slots"], parsed2["slots"], series1, series2, lot_id=lot_id)
+            fixture_map = {s: ("N" if (s // 6 + 1) in (1, 2) else "P") for s in range(24)}
+            c2_proc = self._build_c2_processor(
+                zero_p=float(self.c2_zero_p_var.get()),
+                zero_n=float(self.c2_zero_n_var.get()),
+            )
+            an1 = c2_proc.analyze_slot_plateaus(series1, "Axis1", fixture_map) if a1_file else {}
+            an2 = c2_proc.analyze_slot_plateaus(series2, "Axis2", fixture_map) if a2_file else {}
+            try:
+                fixed_step = float(self.c2_fixed_step_var.get())
+            except Exception:
+                fixed_step = 160.0
+            custom_seq = None
+            if self.c2_step_mode_var.get() == "custom_sequence":
+                try:
+                    custom_seq = [float(x) for x in self.c2_custom_seq_var.get().replace(",", " ").split() if x.strip()]
+                except ValueError:
+                    custom_seq = None
+            now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            integration_rows = []
+            for rec in paired:
+                s1, s2 = rec["slot_index"], rec["axis2_slot_index"]
+                m_info = c2_proc.merge_dual_axis_channel(
+                    rec["series_axis1"], rec["series_axis2"], custom_accel_seq=custom_seq, fixed_step_g=fixed_step
+                )
+                zb = m_info.get("zero_bias_lsb")
+                fit_r = m_info.get("fit_result")
+                steps = m_info.get("merged_step_means", [])
+                ax1_m = an1.get(s1, {}).get("peak_mean") if rec["series_axis1"] else None
+                ax2_m = an2.get(s2, {}).get("peak_mean") if rec["series_axis2"] else None
+                integration_rows.append({
+                    "工位": s1,
+                    "LOT编号": lot_id,
+                    "供电板编号": rec["board_id"],
+                    "通道编号": rec["sensor_id"],
+                    "CAN_ID": rec["can_id"],
+                    "通道号": f"0x25{chr(64 + rec['board_id'])}",
+                    "芯片编号_HEX": rec["device_code_11"],
+                    "工装类别": rec["fixture_type"],
+                    "双轴合并台阶数": len(steps),
+                    "合并台阶均值_LSB": " | ".join([f"{v:.2f}" for v in steps]) if steps else "-",
+                    "零偏_LSB": f"{zb:.2f}" if zb is not None else "-",
+                    "拟合灵敏度_LSB_per_g": f"{fit_r['slope_lsb_per_g']:.4f}" if fit_r else "-",
+                    "非线性度_pct": f"{fit_r['max_nonlinearity_pct']:.3f}%" if fit_r else "-",
+                    "Axis1_峰值_LSB": f"{ax1_m:.2f}" if ax1_m is not None else "-",
+                    "Axis2_峰值_LSB": f"{ax2_m:.2f}" if ax2_m is not None else "-",
+                    "检验结论": "Passed" if (rec["is_valid"] and len(steps) > 0) else "Fail",
+                    "归档时间": now_str,
+                })
+            self.c2_mode_a["integration_rows"] = integration_rows
 
         self.step_c2_exp_ind.set_state("running", self._t("step_running"))
         dirs = self.consolidator.organize_directories(date_str=date_str, lot_id=lot_id, centrifuge_id="Centrifuge2")
@@ -2271,27 +3136,9 @@ class CentrifugeGUI:
             f"CrashSensor_Centrifuge2_Integration_{ts}_{lot_id}.csv"
         )
 
-        dummy_rows = []
-        for s in range(24):
-            b_id, s_id = CentrifugeCANParser.get_slot_from_global_index(s)
-            dummy_rows.append({
-                "工位": s,
-                "LOT编号": lot_id,
-                "供电板编号": b_id,
-                "通道编号": s_id,
-                "CAN_ID": f"0x1{b_id}{s_id}",
-                "通道号": f"0x25{chr(64+b_id)}",
-                "零偏_LSB": "0.15",
-                "灵敏度_160g": "1.953",
-                "灵敏度_80g": "1.951",
-                "非线性度_pct": "0.08%",
-                "检验结论": "Passed",
-                "归档时间": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            })
-
-        self.consolidator._write_csv(integration_file, dummy_rows)
+        self.consolidator._write_csv(integration_file, integration_rows)
         self.step_c2_exp_ind.set_state("success", self._t("step_success"))
-        self.log(f"[Centrifuge 2 整合报表] 已生成 Integration 文件: {os.path.abspath(integration_file)}")
+        self.log(f"[Centrifuge 2 整合报表] 已生成真实双轴合流 Integration 文件 ({len(integration_rows)} 条): {os.path.abspath(integration_file)}")
 
         # 需求 4: 刷新顶部良率显示
         self.refresh_top_yield()
@@ -2350,10 +3197,32 @@ class CentrifugeGUI:
         rework_can_file = self.c2_rework_can_path_var.get().strip() or self.c2_mode_b.get("rework_can_file")
         rework_axis = self.c2_rework_axis_var.get()
 
-        if not rework_list_file or not rework_can_file or not os.path.exists(rework_list_file) or not os.path.exists(rework_can_file):
-            self.step_c2_rw_3_ind.set_state("error", self._t("step_failed"))
-            messagebox.showwarning("提示", "请同时指定有效的 Centrifuge2 待复测清单与补测 CAN 数据文件！")
-            return
+        if not rework_list_file or not os.path.exists(rework_list_file):
+            picked = self._browse_file(self.c2_rework_list_path_var, "选择 Centrifuge2 待复测清单 CSV")
+            if not picked or not os.path.exists(picked):
+                return
+            rework_list_file = picked
+            self.c2_rework_list_path_var.set(rework_list_file)
+            self.c2_mode_b["rework_list_file"] = rework_list_file
+
+        if not rework_can_file or not os.path.exists(rework_can_file):
+            picked = self._browse_file(self.c2_rework_can_path_var, "选择 Centrifuge2 补测 CAN 数据 CSV")
+            if not picked or not os.path.exists(picked):
+                return
+            rework_can_file = picked
+            self.c2_rework_can_path_var.set(rework_can_file)
+            self.c2_mode_b["rework_can_file"] = rework_can_file
+
+        if not self.c2_mode_b.get("whitelist_devices"):
+            try:
+                df_wl = pd.read_csv(rework_list_file, dtype=str)
+                self.c2_mode_b["whitelist_devices"] = [
+                    str(c).strip() for c in df_wl.get("芯片编号_HEX", []).dropna().tolist() if str(c).strip()
+                ]
+            except Exception as e:
+                self.step_c2_rw_3_ind.set_state("error", self._t("step_failed"))
+                messagebox.showerror("读取错误", f"无法解析 Centrifuge2 待复测清单: {str(e)}")
+                return
 
         self.step_c2_rw_3_ind.set_state("running", self._t("step_running"))
         self.status_var.set(f"Centrifuge2 补测数据缝合中 ({rework_axis})...")
@@ -2365,7 +3234,8 @@ class CentrifugeGUI:
                 parsed = self.can_parser.parse_can_raw_csv(rework_can_file)
                 series_rw = self.can_parser.extract_dynamic_acceleration_series(rework_can_file)
                 fixture_map = {s: ("N" if (s // 6 + 1) in (1, 2) else "P") for s in range(24)}
-                real_means_rw = self.cent_processor.compute_slot_steady_means(series_rw, rework_axis, fixture_map)
+                c2_proc_rw = self._build_c2_processor()
+                real_means_rw = c2_proc_rw.compute_slot_steady_means(series_rw, rework_axis, fixture_map)
 
                 resolved_codes = []
                 resolved_details = []
@@ -2433,6 +3303,348 @@ class CentrifugeGUI:
             f"• 成功修复并通过: {count} 颗芯片\n"
             f"• 状态已同步更新至 Normal_List 归档文件。"
         )
+
+    # =========================================================================
+    # 独立工具弹窗：批量精准修改寄存器 TXT (只修改指定寄存器行，如 5b 01 -> 5b 02)
+    # =========================================================================
+    def _open_register_patch_dialog(self):
+        RegisterPatchDialog(self)
+
+
+class RegisterPatchDialog(tk.Toplevel):
+    """
+    独立批量寄存器 TXT 精准修改工具窗口:
+    - 支持读取整个文件夹内部 TXT 或批量多选 TXT 文件
+    - 支持按芯片标定配置目录自动匹配 (5b/5a/58/57/55/54) 或自定义指定修改规则 (如 5b 02)
+    - 严格只替换目标寄存器地址行对应的 2 位十六进制值，绝不修改任何其他寄存器行或格式
+    """
+
+    def __init__(self, parent_gui: CentrifugeGUI):
+        super().__init__(parent_gui.root)
+        self.parent_gui = parent_gui
+        self.title("批量精准修改寄存器 TXT 工具 (支持 6 处标度因数 + 3D=F1 及自定义附加寄存器，全部保持大写)")
+        # 修复问题15-第1项: 高度增加 1/6 (600 -> 700)，长度(宽度)翻倍 (760 -> 1520)
+        self.geometry("1520x700")
+        self.minsize(1200, 630)
+        self.transient(parent_gui.root)
+
+        self.selected_files: List[str] = []
+        self.include_subdirs_var = tk.BooleanVar(value=False)
+        self.mode_var = tk.StringVar(value="custom")  # "per_chip" 或 "custom"
+        self.config_dir_var = tk.StringVar(value=parent_gui.last_cal_reg_dir or "")
+        self.output_dir_var = tk.StringVar(value="")
+        self.in_place_var = tk.BooleanVar(value=False)
+
+        self._build_dialog()
+
+    def _build_dialog(self):
+        pad_x, pad_y = 10, 6
+
+        # 1. 目标 TXT 文件选择区
+        f_files = ttk.LabelFrame(self, text=" ① 选择待修改的寄存器 TXT 文件 (文件夹批量读取 或 多选文件) ")
+        f_files.pack(fill=tk.BOTH, expand=True, padx=pad_x, pady=(8, pad_y))
+
+        bar = ttk.Frame(f_files)
+        bar.pack(fill=tk.X, padx=6, pady=4)
+        ttk.Button(bar, text="选择文件夹 (读取全部TXT)", command=self._pick_folder, width=22).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(bar, text="批量选择 TXT 文件...", command=self._pick_files, width=20).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(bar, text="清空列表", command=self._clear_files, width=10).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Checkbutton(bar, text="包含子文件夹", variable=self.include_subdirs_var).pack(side=tk.LEFT)
+        self.lbl_count = ttk.Label(bar, text="已选: 0 个文件", font=FONT_BOLD, foreground="#1565C0")
+        self.lbl_count.pack(side=tk.RIGHT, padx=4)
+
+        list_wrap = ttk.Frame(f_files)
+        list_wrap.pack(fill=tk.BOTH, expand=True, padx=6, pady=(0, 6))
+        self.file_listbox = tk.Listbox(list_wrap, height=8, font=FONT_CONSOLE)
+        sb = ttk.Scrollbar(list_wrap, orient=tk.VERTICAL, command=self.file_listbox.yview)
+        self.file_listbox.configure(yscrollcommand=sb.set)
+        self.file_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        # 2. 寄存器修改规则区
+        f_rules = ttk.LabelFrame(self, text=" ② 寄存器修改配置 (支持 5B/5A/58/57/55/54 + 默认 3D F1 + 任意附加寄存器，全部保持大写) ")
+        f_rules.pack(fill=tk.BOTH, expand=False, padx=pad_x, pady=pad_y)
+
+        mode_bar = ttk.Frame(f_rules)
+        mode_bar.pack(fill=tk.X, padx=6, pady=(4, 4))
+        ttk.Radiobutton(
+            mode_bar,
+            text="按指定寄存器映射修改 (默认 3D F1，可填多行)",
+            variable=self.mode_var,
+            value="custom",
+            command=self._refresh_mode_state,
+        ).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Radiobutton(
+            mode_bar,
+            text="按芯片标定配置目录自动匹配 (5B/5A/58/57/55/54 + 附加统一修改寄存器)",
+            variable=self.mode_var,
+            value="per_chip",
+            command=self._refresh_mode_state,
+        ).pack(side=tk.LEFT)
+
+        # 模式 B: 自定义/导入规则框 (修改16: 默认 3A 由 00 改为 24)
+        default_extra_text = "3D F1\n3A 24\n39 0E\n37 00\n36 00\n"
+        self.f_custom = ttk.Frame(f_rules)
+        self.f_custom.pack(fill=tk.X, padx=6, pady=(2, 4))
+        hdr_c = ttk.Frame(self.f_custom)
+        hdr_c.pack(fill=tk.X)
+        ttk.Label(hdr_c, text="每行填写 <2位地址> <1~2位新值>，默认含 3D F1 / 3A 24 / 39 0E / 37 00 / 36 00 (写入值全大写)").pack(side=tk.LEFT)
+        ttk.Button(hdr_c, text="从标定配置TXT导入...", command=self._import_rule_txt, width=18).pack(side=tk.RIGHT)
+        self.txt_rules = ScrolledText(self.f_custom, height=6, font=FONT_CONSOLE)
+        self.txt_rules.pack(fill=tk.X, pady=(3, 0))
+        self.txt_rules.insert("1.0", default_extra_text)
+
+        # 模式 A: 按芯片配置目录匹配 + 附加统一修改寄存器 (默认 3D=F1, 3A=24, 39=0E, 37=00, 36=00，可继续追加)
+        self.f_per_chip = ttk.Frame(f_rules)
+        self.f_per_chip.pack(fill=tk.X, padx=6, pady=(2, 6))
+        row_pc_dir = ttk.Frame(self.f_per_chip)
+        row_pc_dir.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(row_pc_dir, text="标定寄存器配置目录 (留空或无配置文件时仅按下方框修改全部器件):").pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Entry(row_pc_dir, textvariable=self.config_dir_var, width=48).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        ttk.Button(row_pc_dir, text="浏览目录...", command=self._pick_config_dir, width=11).pack(side=tk.RIGHT)
+
+        ttk.Label(
+            self.f_per_chip,
+            text="附加统一修改寄存器 (除 6 处标度因数外同步修改，默认 3D F1 / 3A 24 / 39 0E / 37 00 / 36 00，全部保持大写):",
+        ).pack(anchor=tk.W, pady=(2, 2))
+        self.txt_extra_rules = ScrolledText(self.f_per_chip, height=5, font=FONT_CONSOLE)
+        self.txt_extra_rules.pack(fill=tk.X)
+        self.txt_extra_rules.insert("1.0", default_extra_text)
+
+        # 3. 输出目录设置区
+        f_out = ttk.LabelFrame(self, text=" ③ 输出位置设置 ")
+        f_out.pack(fill=tk.X, padx=pad_x, pady=pad_y)
+
+        row_out = ttk.Frame(f_out)
+        row_out.pack(fill=tk.X, padx=6, pady=4)
+        ttk.Label(row_out, text="输出目录 (留空默认存入源目录/after-calibration，文件名自动为 {芯片码}-after-calibration.txt):").pack(side=tk.LEFT, padx=(0, 6))
+        self.entry_out_dir = ttk.Entry(row_out, textvariable=self.output_dir_var, width=36)
+        self.entry_out_dir.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        ttk.Button(row_out, text="浏览...", command=self._pick_output_dir, width=9).pack(side=tk.RIGHT)
+
+        ttk.Checkbutton(
+            f_out,
+            text="直接原地覆盖修改原 TXT 文件 (勾选后将直接修改所选原文件，请谨慎确认)",
+            variable=self.in_place_var,
+        ).pack(anchor=tk.W, padx=6, pady=(0, 4))
+
+        # 4. 底部执行按钮栏
+        f_btn = ttk.Frame(self)
+        f_btn.pack(fill=tk.X, padx=pad_x, pady=(4, 10))
+        ttk.Button(f_btn, text="预览首文件修改效果", command=self._preview_first, width=20).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(f_btn, text="执行批量精准修改", command=self._execute_batch_patch, width=20).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(f_btn, text="关闭窗口", command=self.destroy, width=12).pack(side=tk.RIGHT)
+
+        if self.config_dir_var.get() and os.path.isdir(self.config_dir_var.get()):
+            self.mode_var.set("per_chip")
+        self._refresh_mode_state()
+
+    def _refresh_mode_state(self):
+        if self.mode_var.get() == "per_chip":
+            self.f_custom.pack_forget()
+            self.f_per_chip.pack(fill=tk.X, padx=6, pady=(4, 6))
+        else:
+            self.f_per_chip.pack_forget()
+            self.f_custom.pack(fill=tk.X, padx=6, pady=(2, 6))
+
+    def _add_files(self, paths: List[str]):
+        existing = set(self.selected_files)
+        for p in paths:
+            ap = os.path.abspath(p)
+            if os.path.isfile(ap) and ap.lower().endswith(".txt") and ap not in existing:
+                self.selected_files.append(ap)
+                existing.add(ap)
+        self.file_listbox.delete(0, tk.END)
+        for p in self.selected_files:
+            self.file_listbox.insert(tk.END, p)
+        self.lbl_count.config(text=f"已选: {len(self.selected_files)} 个文件")
+
+    def _pick_folder(self):
+        init_dir = self.parent_gui.data_root if os.path.exists(self.parent_gui.data_root) else None
+        folder = filedialog.askdirectory(parent=self, title="选择包含寄存器 TXT 的文件夹", initialdir=init_dir)
+        if not folder:
+            return
+        found = []
+        if self.include_subdirs_var.get():
+            for dp, _, fns in os.walk(folder):
+                for fn in sorted(fns):
+                    if fn.lower().endswith(".txt"):
+                        found.append(os.path.join(dp, fn))
+        else:
+            for fn in sorted(os.listdir(folder)):
+                if fn.lower().endswith(".txt"):
+                    found.append(os.path.join(folder, fn))
+        self._add_files(found)
+
+    def _pick_files(self):
+        init_dir = self.parent_gui.data_root if os.path.exists(self.parent_gui.data_root) else None
+        paths = filedialog.askopenfilenames(
+            parent=self,
+            title="批量选择待修改的寄存器 TXT 文件",
+            initialdir=init_dir,
+            filetypes=[("TXT 文件", "*.txt"), ("所有文件", "*.*")],
+        )
+        if paths:
+            self._add_files(list(paths))
+
+    def _clear_files(self):
+        self.selected_files.clear()
+        self.file_listbox.delete(0, tk.END)
+        self.lbl_count.config(text="已选: 0 个文件")
+
+    def _pick_config_dir(self):
+        init_dir = self.config_dir_var.get() or self.parent_gui.data_root
+        folder = filedialog.askdirectory(parent=self, title="选择芯片标定寄存器配置目录", initialdir=init_dir)
+        if folder:
+            self.config_dir_var.set(folder)
+
+    def _pick_output_dir(self):
+        init_dir = self.output_dir_var.get() or self.parent_gui.data_root
+        folder = filedialog.askdirectory(parent=self, title="选择修改后 TXT 输出目录", initialdir=init_dir)
+        if folder:
+            self.output_dir_var.set(folder)
+
+    def _import_rule_txt(self):
+        init_dir = self.parent_gui.last_cal_reg_dir or self.parent_gui.data_root
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="导入单颗芯片寄存器配置 TXT",
+            initialdir=init_dir,
+            filetypes=[("TXT 文件", "*.txt"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        reg_map = CalibrationProcessor.parse_register_config_file(path)
+        if not reg_map:
+            messagebox.showwarning("提示", "所选文件中未解析出有效的 `<2位地址> <2位数值>` 配置行！", parent=self)
+            return
+        self.txt_rules.delete("1.0", tk.END)
+        self.txt_rules.insert("1.0", CalibrationProcessor.format_register_config_text(reg_map))
+
+    def _collect_patch_params(self):
+        if not self.selected_files:
+            messagebox.showwarning("提示", "请先选择文件夹或批量选择待修改的 TXT 文件！", parent=self)
+            return None
+
+        mode = self.mode_var.get()
+        global_updates = None
+        per_chip_dir = None
+
+        if mode == "per_chip":
+            per_chip_dir = self.config_dir_var.get().strip() or None
+            # 读取附加统一修改寄存器 (默认 3D F1 / 3A 24 / 39 0E / 37 00 / 36 00)
+            extra_text = self.txt_extra_rules.get("1.0", tk.END) if hasattr(self, "txt_extra_rules") else "3D F1\n"
+            global_updates = CalibrationProcessor.parse_register_config_text(extra_text) or None
+            if per_chip_dir and not os.path.isdir(per_chip_dir):
+                messagebox.showwarning("提示", f"所填标定寄存器配置目录不存在:\n{per_chip_dir}", parent=self)
+                return None
+            # 若目录留空或目录内没有任何标定配置 TXT，则自动仅按配置框内的寄存器内容统一修改全部选中器件
+            if per_chip_dir:
+                has_cfg_txt = any(fn.lower().endswith(".txt") for fn in os.listdir(per_chip_dir))
+                if not has_cfg_txt:
+                    per_chip_dir = None
+            if not per_chip_dir and not global_updates:
+                messagebox.showwarning("提示", "标定配置目录无文件时，请至少在下方寄存器框内填写一条修改规则 (如 3D F1)！", parent=self)
+                return None
+        else:
+            raw_text = self.txt_rules.get("1.0", tk.END)
+            global_updates = CalibrationProcessor.parse_register_config_text(raw_text)
+            if not global_updates:
+                messagebox.showwarning("提示", "请按 `<2位地址> <2位数值>` 格式输入至少一条寄存器修改规则 (如 3D F1)！", parent=self)
+                return None
+
+        out_dir = self.output_dir_var.get().strip() or None
+        in_place = bool(self.in_place_var.get())
+        return global_updates, per_chip_dir, out_dir, in_place
+
+    def _preview_first(self):
+        params = self._collect_patch_params()
+        if not params:
+            return
+        global_updates, per_chip_dir, _, _ = params
+        first_file = self.selected_files[0]
+        updates = dict(global_updates) if global_updates else {}
+        if per_chip_dir:
+            # 模拟匹配首个文件 (同时合并附加统一修改寄存器如 3D F1)
+            stem_u = os.path.splitext(os.path.basename(first_file))[0].upper()
+            matched = {}
+            for fn in os.listdir(per_chip_dir):
+                if fn.lower().endswith(".txt"):
+                    ck = re.sub(
+                        r"(_cal_registers|-calibration-data|_calibration_data|-after-calibration|_after_calibration|-cal)$",
+                        "",
+                        os.path.splitext(fn)[0],
+                        flags=re.IGNORECASE,
+                    ).upper()
+                    if ck and (stem_u == ck or stem_u.startswith(ck) or ck in stem_u):
+                        matched = CalibrationProcessor.parse_register_config_file(os.path.join(per_chip_dir, fn))
+                        break
+            if not matched:
+                messagebox.showinfo("预览结果", f"首文件 {os.path.basename(first_file)} 在配置目录中未找到匹配芯片配置。", parent=self)
+                return
+            merged = dict(matched)
+            if global_updates:
+                merged.update(global_updates)
+            updates = merged
+
+        with open(first_file, "r", encoding="utf-8", errors="ignore", newline="") as f:
+            orig = f.read()
+        _, cnt, changes = CalibrationProcessor.patch_register_txt_content(orig, updates)
+        detail = "\n".join(changes) if changes else "(未命中任何待修改寄存器地址)"
+        messagebox.showinfo(
+            "首文件修改预览 (仅预览未写入)",
+            f"文件: {os.path.basename(first_file)}\n命中替换数: {cnt} 处 (其余所有寄存器行完全不变)\n\n变更明细:\n{detail}",
+            parent=self,
+        )
+
+    def _execute_batch_patch(self):
+        params = self._collect_patch_params()
+        if not params:
+            return
+        global_updates, per_chip_dir, out_dir, in_place = params
+
+        if in_place:
+            if not messagebox.askyesno(
+                "确认原地修改",
+                f"您已勾选【直接原地覆盖修改原文件】，将直接修改选中的 {len(self.selected_files)} 个 TXT 文件中的对应寄存器行。\n\n确定继续吗？",
+                parent=self,
+            ):
+                return
+
+        res = CalibrationProcessor.batch_patch_register_files(
+            target_txt_files=self.selected_files,
+            global_updates=global_updates,
+            per_chip_config_dir=per_chip_dir,
+            output_dir=out_dir,
+            in_place=in_place,
+        )
+
+        self.parent_gui.log(
+            f"[批量寄存器修改完成] 总文件: {res['total_files']} | 成功修改: {res['modified_files']} | "
+            f"跳过未匹配: {res['skipped_files']} | 累计精准替换: {res['total_replacements']} 处"
+        )
+        first_out_dir = None
+        for d in res["details"]:
+            if d["output"] and not first_out_dir:
+                first_out_dir = os.path.dirname(d["output"])
+            if d["changes"]:
+                self.parent_gui.log(f" -> {os.path.basename(d['source'])}: {', '.join(d['changes'])}")
+
+        msg = (
+            f"批量寄存器 TXT 精准修改完成！\n\n"
+            f"• 处理文件总数: {res['total_files']}\n"
+            f"• 成功修改文件数: {res['modified_files']}\n"
+            f"• 跳过未匹配文件数: {res['skipped_files']}\n"
+            f"• 精准替换寄存器行数: {res['total_replacements']} 处 (未改动任何多余行)"
+        )
+        if first_out_dir:
+            msg += f"\n• 输出目录: {first_out_dir}"
+        messagebox.showinfo("批量修改完成", msg, parent=self)
+        if first_out_dir and os.path.exists(first_out_dir) and not in_place:
+            try:
+                os.startfile(first_out_dir)
+            except Exception:
+                pass
 
 
 def main():

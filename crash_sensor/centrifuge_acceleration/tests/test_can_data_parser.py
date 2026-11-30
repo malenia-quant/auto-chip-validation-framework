@@ -64,25 +64,28 @@ class TestCentrifugeCANParser:
         ]
 
     def test_4in1_filename_builder(self):
-        """TC-NAME-001 / TC-4IN1-001: 测试标准 4 颗芯片命名与中划线拼接"""
+        """TC-NAME-001 / TC-4IN1-001: 测试标准 4 颗 12 位芯片器件码命名与中划线拼接 (CFG29+CFG28+CFG27)"""
         parser = CentrifugeCANParser()
-        chips = ["00030020001", "00030020002", "00030020003", "00030020004"]
+        assert parser.format_12digit_device_code(0x0001, 0x0002, 0x0003) == "000300020001"
+        assert parser.format_12digit_device_code(0x0005, 0x3581, 0x0000) == "000035810005"
+        assert parser.format_12digit_device_code(0x000A, 0x3581, 0x0000) == "00003581000A"
+        chips = ["000300020001", "000300020002", "000300020003", "000300020004"]
         filename = parser.build_4in1_filename(chips)
-        assert filename == "00030020001-00030020002-00030020003-00030020004-LOG.txt"
+        assert filename == "000300020001-000300020002-000300020003-000300020004-LOG.txt"
 
     def test_4in1_filename_with_ng_placeholder(self):
-        """TC-NAME-002 / TC-4IN1-002: 中间存在 NG 或空槽时补齐 00000000000"""
+        """TC-NAME-002 / TC-4IN1-002: 中间存在 NG 或空槽时补齐 000000000000"""
         parser = CentrifugeCANParser()
         # 仅传入两颗芯片
-        chips = ["00030020001", None, "00030020003"]
+        chips = ["000300020001", None, "000300020003"]
         filename = parser.build_4in1_filename(chips)
-        assert filename == "00030020001-00000000000-00030020003-00000000000-LOG.txt"
+        assert filename == "000300020001-000000000000-000300020003-000000000000-LOG.txt"
 
     def test_4in1_filename_all_ng(self):
-        """TC-NAME-003: 全 NG 时生成 4 个 00000000000"""
+        """TC-NAME-003: 全 NG 时生成 4 个 000000000000"""
         parser = CentrifugeCANParser()
         filename = parser.build_4in1_filename([])
-        assert filename == "00000000000-00000000000-00000000000-00000000000-LOG.txt"
+        assert filename == "000000000000-000000000000-000000000000-000000000000-LOG.txt"
 
     def test_signed_acceleration_twos_complement(self):
         """测试带符号补码转换 (>512 则 -1024)"""
@@ -203,5 +206,30 @@ class TestCentrifugeCANParser:
         slot_0 = res_parsed["slots"][0]
         assert slot_0["is_valid"] is True
         assert slot_0["can_id"] == "0x111"
+
+    def test_0x25x_preserves_zero_and_256_lsb_values(self, tmp_path):
+        """验证 00 00 (0g基准=0 LSB) 与 01 00 (+256 LSB) 不会被误当作空载丢弃，仅过滤 01 f0 与 ff ff"""
+        parser = CentrifugeCANParser()
+        csv_file = tmp_path / "test_zero_256.csv"
+
+        tokens = []
+        tokens.extend(["00", "00", "01", "f0", "01", "f0"])  # Slot 0: 0 LSB (0g)
+        tokens.extend(["01", "00", "01", "f0", "01", "f0"])  # Slot 1: +256 LSB
+        tokens.extend(["03", "9C", "01", "f0", "01", "f0"])  # Slot 2: 924 -> -100 LSB
+        tokens.extend(["01", "f0", "01", "f0", "01", "f0"])  # Slot 3: 空载
+        tokens.extend(["ff", "ff", "01", "f0", "01", "f0"])  # Slot 4: 无效填充
+        tokens.extend(["03", "FF", "01", "f0", "01", "f0"])  # Slot 5: -1 LSB
+        tokens.extend(["02", "10"] * 6)
+
+        csv_file.write_text(f"ID,Data_Hex\n0x25a,{' '.join(tokens)}\n", encoding="utf-8-sig")
+
+        series = parser.extract_dynamic_acceleration_series(str(csv_file))
+        assert series[0] == [0.0]
+        assert series[1] == [256.0]
+        assert series[2] == [-100.0]
+        assert series[3] == []
+        assert series[4] == []
+        assert series[5] == [-1.0]
+
 
 

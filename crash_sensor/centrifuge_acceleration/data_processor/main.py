@@ -36,67 +36,74 @@ def run_cli_batch(lot_id: str, axis1_file: str, axis2_file: str, output_base: st
     series2 = can_parser.extract_dynamic_acceleration_series(axis2_file)
 
     fixture_map = {s: ("N" if (s // 6 + 1) in (1, 2) else "P") for s in range(24)}
-    real_means1 = cent_processor.compute_slot_steady_means(series1, "Axis1", fixture_map)
-    real_means2 = cent_processor.compute_slot_steady_means(series2, "Axis2", fixture_map)
+    analysis1 = cent_processor.analyze_slot_plateaus(series1, "Axis1", fixture_map)
+    analysis2 = cent_processor.analyze_slot_plateaus(series2, "Axis2", fixture_map)
 
-    print(f"[3/4] 双轴数据聚合与标定计算...")
+    print(f"[3/4] 双轴数据合流配对、多台阶解析与标定计算...")
+    paired_records = consolidator.pair_dual_axis_slots(
+        ax1_slots=ax1_parsed["slots"],
+        ax2_slots=ax2_parsed["slots"],
+        series1=series1,
+        series2=series2,
+        lot_id=lot_id,
+    )
+
     tested_list = []
-    for s in range(24):
-        item1 = ax1_parsed["slots"].get(s, {})
-        item2 = ax2_parsed["slots"].get(s, {})
-
-        b_id, s_id = CentrifugeCANParser.get_slot_from_global_index(s)
-        fixture = "N" if (b_id in (1, 2)) else "P"
-
-        # 检查空载 (两个轴均无器件或均为空载报文)
-        is_empty1 = (not item1) or item1.get("status_msg") == "空载通道 (无器件)"
-        is_empty2 = (not item2) or item2.get("status_msg") == "空载通道 (无器件)"
-        if is_empty1 and is_empty2:
-            continue
-
-        # 检查报文通信损坏/断路
-        is_broken1 = item1 and (not item1.get("is_valid", False)) and item1.get("status_msg") != "空载通道 (无器件)"
-        is_broken2 = item2 and (not item2.get("is_valid", False)) and item2.get("status_msg") != "空载通道 (无器件)"
-
-        dev_code = item1.get("device_code_11") or item2.get("device_code_11") or "00000000000"
-        uid = item1.get("uid_32") or item2.get("uid_32") or "-"
-
-        if is_broken1 or is_broken2:
-            status_err = item1.get("status_msg") if is_broken1 else item2.get("status_msg")
+    for rec in paired_records:
+        s1 = rec["slot_index"]
+        s2 = rec["axis2_slot_index"]
+        if not rec["is_valid"]:
+            rec["Axis1_Mean"] = None
+            rec["Axis2_Mean"] = None
             tested_list.append({
-                "device_code_11": dev_code,
-                "uid_32": uid,
-                "can_id": f"0x1{b_id}{s_id}",
-                "board_id": b_id,
-                "sensor_id": s_id,
-                "fixture_type": fixture,
+                "device_code_11": rec["device_code_11"],
+                "uid_32": rec["uid_32"],
+                "can_id": rec["can_id"],
+                "board_id": rec["board_id"],
+                "sensor_id": rec["sensor_id"],
+                "slot_index": s1,
+                "fixture_type": rec["fixture_type"],
                 "is_valid": False,
-                "status_msg": status_err or "通信故障",
+                "status_msg": rec["status_msg"],
                 "Axis1_Mean": None,
                 "Axis2_Mean": None,
+                "lot_id": lot_id,
             })
             continue
 
-        # 提取实测加速度稳态均值 (若通道未测/缺轴，则保持 None 触发 Rework)
-        ax1_mean = real_means1.get(s) if (item1 and item1.get("is_valid")) else None
-        ax2_mean = real_means2.get(s) if (item2 and item2.get("is_valid")) else None
+        has_a1_data = bool(rec["series_axis1"]) and (rec["has_axis1_id"] or rec["missing_id_frame"])
+        has_a2_data = bool(rec["series_axis2"]) and (rec["has_axis2_id"] or rec["missing_id_frame"])
+        a1_info = analysis1.get(s1, {})
+        a2_info = analysis2.get(s2, {})
+        ax1_mean = a1_info.get("peak_mean") if has_a1_data else None
+        ax2_mean = a2_info.get("peak_mean") if has_a2_data else None
+        rec["Axis1_Mean"] = ax1_mean
+        rec["Axis2_Mean"] = ax2_mean
+
+        fault_msgs = []
+        if has_a1_data and a1_info.get("is_fault"):
+            fault_msgs.extend([f"Axis1:{r}" for r in a1_info.get("fault_reasons", [])])
+        if has_a2_data and a2_info.get("is_fault"):
+            fault_msgs.extend([f"Axis2:{r}" for r in a2_info.get("fault_reasons", [])])
 
         tested_list.append({
-            "device_code_11": dev_code,
-            "uid_32": uid,
-            "can_id": f"0x1{b_id}{s_id}",
-            "board_id": b_id,
-            "sensor_id": s_id,
-            "fixture_type": fixture,
-            "is_valid": True,
-            "status_msg": "正常",
+            "device_code_11": rec["device_code_11"],
+            "uid_32": rec["uid_32"],
+            "can_id": rec["can_id"],
+            "board_id": rec["board_id"],
+            "sensor_id": rec["sensor_id"],
+            "slot_index": s1,
+            "fixture_type": rec["fixture_type"],
+            "is_valid": (len(fault_msgs) == 0),
+            "status_msg": "; ".join(fault_msgs) if fault_msgs else rec["status_msg"],
             "Axis1_Mean": ax1_mean,
             "Axis2_Mean": ax2_mean,
+            "lot_id": lot_id,
         })
 
     normal, rework, abnormal = consolidator.classify_devices(tested_list, calibration_processor=cal_processor)
 
-    print(f"[4/4] 产出三清单与归档目录树...")
+    print(f"[4/4] 产出三清单、双轴合流过程文件与归档目录树...")
     # 尝试从输入文件名中提取日期与时间戳 (如 20260907_120000)
     ts_match = re.search(r"(\d{8}_\d{6})", axis1_file)
     ts = ts_match.group(1) if ts_match else datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -105,6 +112,32 @@ def run_cli_batch(lot_id: str, axis1_file: str, axis2_file: str, output_base: st
     dirs = consolidator.organize_directories(date_str=date_str, lot_id=lot_id)
     out_files = consolidator.export_tri_lists(dirs["daily_dir"], ts, normal, rework, abnormal)
     cal_file = consolidator.export_calibration_file(dirs["calibration_dir"], ts, lot_id, normal)
+
+    cal_lookup = {}
+    for it in normal:
+        cal_lookup[str(it.get("芯片编号_HEX"))] = {"Span": it.get("Span", "-"), "ADJ_HEX": it.get("ADJ_HEX", "-"), "状态": "Passed"}
+    for it in rework:
+        cal_lookup[str(it.get("芯片编号_HEX"))] = {"Span": "-", "ADJ_HEX": "-", "状态": f"Rework({it.get('缺失轴向', '')})"}
+    for it in abnormal:
+        cal_lookup[str(it.get("芯片编号_HEX"))] = {"Span": it.get("Span", "-"), "ADJ_HEX": "-", "状态": f"Fail({it.get('异常类型', '')})"}
+
+    dual_artifacts = consolidator.export_dual_axis_process_artifacts(
+        lot_dir=dirs["normal_lot_dir"],
+        timestamp=ts,
+        lot_id=lot_id,
+        paired_records=paired_records,
+        cent_processor=cent_processor,
+        centrifuge_id="Centrifuge1",
+        cal_lookup=cal_lookup,
+        generate_plots=True,
+    )
+    reg_artifacts = consolidator.export_per_chip_register_configs(
+        lot_dir=dirs["normal_lot_dir"],
+        timestamp=ts,
+        lot_id=lot_id,
+        normal_list=normal,
+        calibration_processor=cal_processor,
+    )
 
     total = len(normal) + len(rework) + len(abnormal)
     yield_rate = (len(normal) / total * 100) if total > 0 else 0.0
@@ -115,6 +148,10 @@ def run_cli_batch(lot_id: str, axis1_file: str, axis2_file: str, output_base: st
     print(f"直通良率 (Yield Rate): {yield_rate:.1f}%")
     print(f"三清单导出路径 (日目录): {dirs['daily_dir']}")
     print(f"标定汇总导出路径 (月目录): {cal_file}")
+    print(f"单芯片标定寄存器配置 ({len(reg_artifacts['chip_files'])} 颗): {reg_artifacts['reg_dir']}")
+    print(f"双轴合流原始码值 CSV: {dual_artifacts['merged_raw_csv']}")
+    print(f"双轴合流稳态阶梯 CSV: {dual_artifacts['merged_staircase_csv']}")
+    print(f"双轴合流过程图谱 ({len(dual_artifacts['plot_files'])} 张): {dual_artifacts['merged_plot_dir']}")
     print("=" * 60)
 
 
