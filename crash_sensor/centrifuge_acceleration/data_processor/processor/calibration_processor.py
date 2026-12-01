@@ -335,6 +335,81 @@ class CalibrationProcessor:
         return os.path.abspath(target), count, changes
 
     @classmethod
+    def index_per_chip_config_dir(cls, per_chip_config_dir: str) -> Dict[str, Dict[str, str]]:
+        """
+        扫描并索引芯片标定寄存器配置目录，完整兼容：
+        1. 直接选择单个 Calibration_Registers 文件夹；
+        2. 选择上层多 LOT 目录 (如 Normal_Lot 或 2026/12/01)，自动递归检测全部
+           LOT*/Calibration_Registers 文件夹内的单芯片标定 TXT；
+        3. 若上述位置均无文件，兜底扫描子目录内有效寄存器配置 TXT (自动跳过 after-calibration 输出目录)。
+        当同一颗芯片在多个 LOT 复测时，按文件修改时间升序覆盖，确保最新 LOT 的标定值生效。
+        """
+        chip_configs: Dict[str, Dict[str, str]] = {}
+        if not per_chip_config_dir or not os.path.isdir(per_chip_config_dir):
+            return chip_configs
+
+        direct_txts: List[str] = []
+        cal_reg_txts: List[str] = []
+        fallback_txts: List[str] = []
+        root_abs = os.path.abspath(per_chip_config_dir)
+
+        for dp, dirnames, fns in os.walk(root_abs):
+            # 跳过输出目录，避免误把已修改的 after-calibration 当作标定源配置
+            dirnames[:] = [
+                d for d in dirnames
+                if d.lower() not in ("after-calibration", "after_calibration", "__pycache__")
+            ]
+            rel_parts = [p.lower() for p in os.path.relpath(dp, root_abs).split(os.sep)] if dp != root_abs else []
+            in_cal_reg_dir = ("calibration_registers" in rel_parts) or (os.path.basename(dp).lower() == "calibration_registers")
+            is_root = (dp == root_abs)
+
+            for fn in fns:
+                if not fn.lower().endswith(".txt"):
+                    continue
+                full_p = os.path.join(dp, fn)
+                if is_root:
+                    direct_txts.append(full_p)
+                elif in_cal_reg_dir:
+                    cal_reg_txts.append(full_p)
+                else:
+                    fallback_txts.append(full_p)
+
+        # 优先使用根目录直接 TXT + 全部 Calibration_Registers 子目录 TXT；若全空再兜底扫描其他子目录
+        candidate_files = direct_txts + cal_reg_txts
+        if not candidate_files:
+            candidate_files = fallback_txts
+
+        # 按修改时间升序排序：同芯片多 LOT 复测时，较新的 LOT 自动覆盖旧 LOT
+        def _sort_key(p: str):
+            try:
+                return (os.path.getmtime(p), p)
+            except Exception:
+                return (0.0, p)
+
+        for full_p in sorted(candidate_files, key=_sort_key):
+            fn = os.path.basename(full_p)
+            stem = os.path.splitext(fn)[0]
+            chip_key = re.sub(
+                r"(_cal_registers|-calibration-data|_calibration_data|-after-calibration|_after_calibration|-cal)$",
+                "",
+                stem,
+                flags=re.IGNORECASE,
+            )
+            parsed = cls.parse_register_config_file(full_p)
+            if parsed:
+                chip_configs[chip_key.upper()] = parsed
+                chip_configs[stem.upper()] = parsed
+                stripped_key = chip_key.upper().lstrip("0")
+                if stripped_key:
+                    chip_configs[stripped_key] = parsed
+                    if re.match(r"^[0-9A-F]{1,12}$", stripped_key):
+                        chip_configs[stripped_key.zfill(12)] = parsed
+                        if len(stripped_key) <= 11:
+                            chip_configs[stripped_key.zfill(11)] = parsed
+
+        return chip_configs
+
+    @classmethod
     def batch_patch_register_files(
         cls,
         target_txt_files: List[str],
@@ -346,36 +421,17 @@ class CalibrationProcessor:
         """
         批量精准修改寄存器 TXT 文件:
         - 支持两种模式:
-          1. 按芯片名自动匹配 (per_chip_config_dir): 为每个目标 txt 文件按文件名中的芯片编号自动寻找对应的
-             `{chip}_cal_registers.txt` (或 `{chip}.txt`)，读取其 5b/5a/58/57/55/54 并精准写回。
+          1. 按芯片名自动匹配 (per_chip_config_dir): 自动兼容单 Calibration_Registers 目录及
+             上层多 LOT 目录下的全部 Calibration_Registers 文件夹，读取每颗芯片标定寄存器并精准写回。
           2. 统一规则模式 (global_updates): 将指定的寄存器映射 (如 {"5b": "02"}) 应用到全部选中 txt 文件。
         - 只修改命中地址行的数值，不改动文件中任何其他寄存器或格式。
         """
-        # 预索引 per_chip_config_dir 下的配置文件
-        chip_configs: Dict[str, Dict[str, str]] = {}
-        if per_chip_config_dir and os.path.isdir(per_chip_config_dir):
-            for fn in os.listdir(per_chip_config_dir):
-                if fn.lower().endswith(".txt"):
-                    full_p = os.path.join(per_chip_config_dir, fn)
-                    stem = os.path.splitext(fn)[0]
-                    # 去除常见后缀以便按芯片号精确匹配
-                    chip_key = re.sub(
-                        r"(_cal_registers|-calibration-data|_calibration_data|-after-calibration|_after_calibration|-cal)$",
-                        "",
-                        stem,
-                        flags=re.IGNORECASE,
-                    )
-                    parsed = cls.parse_register_config_file(full_p)
-                    if parsed:
-                        chip_configs[chip_key.upper()] = parsed
-                        chip_configs[stem.upper()] = parsed
-                        stripped_key = chip_key.upper().lstrip("0")
-                        if stripped_key:
-                            chip_configs.setdefault(stripped_key, parsed)
-                            if re.match(r"^[0-9A-F]{1,12}$", stripped_key):
-                                chip_configs.setdefault(stripped_key.zfill(12), parsed)
-                                if len(stripped_key) <= 11:
-                                    chip_configs.setdefault(stripped_key.zfill(11), parsed)
+        # 预索引 per_chip_config_dir (含多 LOT 下全部 Calibration_Registers) 配置文件
+        chip_configs: Dict[str, Dict[str, str]] = (
+            cls.index_per_chip_config_dir(per_chip_config_dir)
+            if per_chip_config_dir
+            else {}
+        )
 
         results = []
         modified_files = 0

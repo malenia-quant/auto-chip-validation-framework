@@ -288,38 +288,32 @@ class TestCentrifugeProcessor:
         sig_0 = np.round(rng.normal(0.0, 0.25, 20000))               # 纯0g无台阶
         sig_bad_ratio = build_steps([20.0, 35.0, 48.0, 100.0], sign=1.0)  # 4台阶但比例畸变
 
-        # 1. settings.ini 默认严格 4 台阶模式，取消兼容 2 台阶
+        # 1. 修改16 261127-第3项: settings.ini 默认固定为 2 台阶模式 (80/160g)，120g 共振取消四台阶
         config_path = os.path.abspath(
             os.path.join(os.path.dirname(__file__), "..", "data_processor", "config", "settings.ini")
         )
-        proc_strict_4 = CentrifugeProcessor(config_path=config_path)
-        assert proc_strict_4.expected_step_counts == (4,)
+        proc_default_2 = CentrifugeProcessor(config_path=config_path)
+        assert proc_default_2.expected_step_counts == (2,)
 
-        # 4台阶通过；2台阶、3台阶、1台阶、0台阶、畸变4台阶全部必须判 Fail
+        # 默认 2 台阶模式: 2台阶(80/160g)通过；4台阶、3台阶、1台阶、0台阶全部判 Fail
+        assert proc_default_2.detect_adaptive_plateaus(sig_2)["is_fault"] is False
+        assert proc_default_2.detect_adaptive_plateaus(sig_4)["is_fault"] is True
+        assert proc_default_2.detect_adaptive_plateaus(sig_3)["is_fault"] is True
+        assert proc_default_2.detect_adaptive_plateaus(sig_1)["is_fault"] is True
+        assert proc_default_2.detect_adaptive_plateaus(sig_0)["is_fault"] is True
+
+        # 显式 4 台阶测试保留门禁比例与阶数校验覆盖
+        proc_strict_4 = CentrifugeProcessor(steady_points_max=0, expected_step_counts=(4,))
         r4 = proc_strict_4.detect_adaptive_plateaus(sig_4)
         assert r4["is_fault"] is False and r4["num_steps"] == 4
-
         r2_in_4 = proc_strict_4.detect_adaptive_plateaus(sig_2)
         assert r2_in_4["is_fault"] is True
         assert any("合理台阶数不符" in msg for msg in r2_in_4["fault_reasons"])
-
-        r3 = proc_strict_4.detect_adaptive_plateaus(sig_3)
-        assert r3["is_fault"] is True
-        assert any("合理台阶数不符" in msg for msg in r3["fault_reasons"])
-
-        r1 = proc_strict_4.detect_adaptive_plateaus(sig_1)
-        assert r1["is_fault"] is True
-        assert any("合理台阶数不符" in msg for msg in r1["fault_reasons"])
-
-        r0 = proc_strict_4.detect_adaptive_plateaus(sig_0)
-        assert r0["is_fault"] is True
-        assert any("合理台阶数不符" in msg for msg in r0["fault_reasons"])
-
         r_bad = proc_strict_4.detect_adaptive_plateaus(sig_bad_ratio)
         assert r_bad["is_fault"] is True
         assert any("台阶幅值比例异常" in msg for msg in r_bad["fault_reasons"])
 
-        # 2. 即使误传 "2,4"，parse_expected_step_counts 也取消兼容，严格按 4 台阶执行
+        # 2. 即使误传 "2,4"，parse_expected_step_counts 也不兼容
         assert CentrifugeProcessor.parse_expected_step_counts("2,4") == (4,)
 
         # 3. 严格 2 台阶模式 (80g/160g): 2 台阶 Pass，4 台阶和 3 台阶均判 Fail
@@ -344,6 +338,109 @@ class TestCentrifugeProcessor:
         assert r_soc["mean_160_pos"] is not None and abs(r_soc["mean_160_pos"] - 304.0) < 8.0
         # 160g 单台阶模式下，多台阶波形 (4 台阶) 应报不符
         assert proc_c2_160g.detect_adaptive_plateaus(sig_4)["is_fault"] is True
+
+    def test_short_dwell_80g_160g_with_long_curved_decel(self):
+        """修改16-第6项: 复现现场 00013583000D_B4S6_Axis2_Waveform.png 短保压双台阶 + 3.5万点长缓坡减速波形"""
+        rng = np.random.default_rng(20261201)
+        proc = CentrifugeProcessor(steady_points_max=0, expected_step_counts=(2,))
+
+        def build_short_dwell_waveform(dwell_80: int, dwell_160: int, sign: float = 1.0) -> np.ndarray:
+            parts = [
+                # 0..4000: 上电瞬态 + 0g 基线
+                np.concatenate([np.linspace(sign * 7.0, 0.0, 600), rng.normal(0.0, 0.2, 3400)]),
+                # 4000..8000: 0 -> 80g 爬坡 (~49.5 LSB)
+                np.linspace(0.0, sign * 49.5, 4000) + rng.normal(0.0, 0.25, 4000),
+                # 80g 短保压台阶 (含轻微 0.5 LSB 漂移，验证不被中间单调斜坡过滤器误删)
+                np.linspace(sign * 49.2, sign * 49.8, dwell_80) + rng.normal(0.0, 0.25, dwell_80),
+                # 80g -> 160g 爬坡 (~99.0 LSB)
+                np.linspace(sign * 49.8, sign * 99.0, 4000) + rng.normal(0.0, 0.25, 4000),
+                # 160g 短保压台阶
+                sign * 99.0 + rng.normal(0.0, 0.25, dwell_160),
+            ]
+            # 35,000 点缓慢弯曲降速到 ~7 LSB (模拟惯性滑行未完全回零)
+            t = np.linspace(0.0, 1.0, 35000)
+            decel = sign * (7.0 + (99.0 - 7.0) * ((1.0 - t) ** 1.45)) + rng.normal(0.0, 0.25, 35000)
+            parts.append(decel)
+            return np.round(np.concatenate(parts))
+
+        # 场景 A: 复现截图 (~51,000 点，80g 与 160g 保压各 2000 点)
+        sig_2000 = build_short_dwell_waveform(dwell_80=2000, dwell_160=2000, sign=1.0)
+        res_2000 = proc.detect_adaptive_plateaus(sig_2000)
+        assert res_2000["is_fault"] is False, f"短保压2000点双台阶应Pass，实际异常: {res_2000['fault_reasons']}"
+        assert res_2000["num_steps"] == 2, f"预期2台阶(80/160g)，实际 {res_2000['num_steps']}: {res_2000['step_means_pos']}"
+        assert abs(res_2000["mean_80_pos"] - 49.5) < 1.5
+        assert abs(res_2000["mean_160_pos"] - 99.0) < 1.5
+
+        # 场景 B: 更极端的短旋转时间 (80g 与 160g 保压仅 800 点，负向轴)
+        sig_800 = build_short_dwell_waveform(dwell_80=800, dwell_160=800, sign=-1.0)
+        res_800 = proc.detect_adaptive_plateaus(sig_800)
+        assert res_800["is_fault"] is False, f"极短保压800点双台阶应Pass，实际异常: {res_800['fault_reasons']}"
+        assert res_800["num_steps"] == 2, f"预期2台阶(80/160g)，实际 {res_800['num_steps']}: {res_800['step_means_neg']}"
+        assert abs(res_800["mean_80_neg"] - (-49.5)) < 1.5
+        assert abs(res_800["mean_160_neg"] - (-99.0)) < 1.5
+
+    def test_no_false_plateaus_on_long_quantized_deceleration_tail(self):
+        """复现现场 B3-S2 (000035830007) 9.9 万点长缓坡减速波形：严禁在 7~8 万点减速尾部多检出假台阶 (如 S1: 17.4)"""
+        rng = np.random.default_rng(20261202)
+        proc = CentrifugeProcessor(steady_points_max=0, expected_step_counts=(2,))
+
+        for exp, tail_len in ((2.2, 50500), (1.4, 75000), (3.0, 50500)):
+            parts = [
+                np.concatenate([np.linspace(7.0, 0.0, 500), rng.normal(0.0, 0.15, 12500)]),
+                np.linspace(0.0, 52.3, 5500) + rng.normal(0.0, 0.15, 5500),
+                52.3 + rng.normal(0.0, 0.15, 12000),
+                np.linspace(52.3, 107.0, 6000) + rng.normal(0.0, 0.15, 6000),
+                107.0 + rng.normal(0.0, 0.15, 12000),
+                2.5 + (107.0 - 2.5) * ((1.0 - np.linspace(0.0, 1.0, tail_len)) ** exp) + rng.normal(0.0, 0.15, tail_len),
+            ]
+            sig = np.round(np.concatenate(parts))
+            res = proc.detect_adaptive_plateaus(sig)
+            assert res["is_fault"] is False, f"exp={exp}, tail={tail_len} 应严格 Pass，实际异常: {res['fault_reasons']}"
+            assert res["num_steps"] == 2, (
+                f"exp={exp}, tail={tail_len} 严禁在减速尾部多检出假台阶，预期2个，实际{res['num_steps']}: {res['step_means_pos']}"
+            )
+            assert abs(res["mean_80_pos"] - 52.3) < 1.5
+            assert abs(res["mean_160_pos"] - 107.0) < 1.5
+
+    def test_no_false_boundary_stub_when_stopped_mid_deceleration(self):
+        """复现现场 B2-S5 (000035840065) 2.96 万点波形：减速至 -44 LSB 时提前停止采集，严禁在末尾 29300~29600 多检出假台阶 S1:-44.0"""
+        rng = np.random.default_rng(20261203)
+        proc = CentrifugeProcessor(steady_points_max=0, expected_step_counts=(2,))
+
+        parts = [
+            np.concatenate([np.linspace(7.0, 0.0, 200), rng.normal(0.0, 0.15, 1100)]),
+            np.linspace(0.0, -50.0, 4000) + rng.normal(0.0, 0.15, 4000),
+            -50.0 + rng.normal(0.0, 0.15, 1700),
+            np.linspace(-50.0, -101.0, 4300) + rng.normal(0.0, 0.15, 4300),
+            -101.0 + rng.normal(0.0, 0.15, 1700),
+            # 减速斜坡到 -44 LSB 后人工点击停止采集，末尾 300 点停留在同一量化整数 -44
+            np.linspace(-101.0, -44.0, 16300) + rng.normal(0.0, 0.15, 16300),
+            np.full(300, -44.0),
+        ]
+        sig = np.round(np.concatenate(parts))
+        res = proc.detect_adaptive_plateaus(sig)
+        assert res["is_fault"] is False, f"提前停止采集的正常双台阶波形应 Pass，实际异常: {res['fault_reasons']}"
+        assert res["num_steps"] == 2, f"严禁在末尾多检出 -44 假台阶，预期2个，实际{res['num_steps']}: {res['step_means_neg']}"
+        assert abs(res["mean_80_neg"] - (-50.0)) < 1.5
+        assert abs(res["mean_160_neg"] - (-101.0)) < 1.5
+
+        # 复现现场 B4-S5 (0000358500A8) 3.71 万点波形: 减速至 36.9 后又继续下降约 100 点才停止 (非紧贴末尾点)
+        parts_b4s5 = [
+            np.concatenate([np.linspace(8.0, 0.0, 400), rng.normal(0.0, 0.15, 5300)]),
+            np.linspace(0.0, 49.7, 3900) + rng.normal(0.0, 0.15, 3900),
+            49.7 + rng.normal(0.0, 0.15, 1900),
+            np.linspace(49.7, 100.9, 4100) + rng.normal(0.0, 0.15, 4100),
+            100.9 + rng.normal(0.0, 0.15, 1900),
+            np.linspace(100.9, 37.0, 19000) + rng.normal(0.0, 0.15, 19000),
+            np.full(450, 36.9),
+            np.linspace(36.9, 35.5, 120),
+        ]
+        sig_b4s5 = np.round(np.concatenate(parts_b4s5))
+        res_b4s5 = proc.detect_adaptive_plateaus(sig_b4s5)
+        assert res_b4s5["is_fault"] is False, f"B4-S5 波形应严格 Pass，实际异常: {res_b4s5['fault_reasons']}"
+        assert res_b4s5["num_steps"] == 2, f"严禁在滑行减速段 36.9 处多检出假台阶，实际{res_b4s5['num_steps']}: {res_b4s5['step_means_pos']}"
+        assert abs(res_b4s5["mean_80_pos"] - 49.7) < 1.5
+        assert abs(res_b4s5["mean_160_pos"] - 100.9) < 1.5
 
 
 

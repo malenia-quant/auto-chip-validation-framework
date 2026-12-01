@@ -231,3 +231,28 @@ OTHER_REG    31 30  DATA: 16h0001
         assert res_empty["skipped_files"] == 0
         assert res_empty["total_replacements"] == 2
 
+        # 4. 修改16-第9项: 兼容上层多 LOT 目录 (如 Normal_Lot/LOT1/Calibration_Registers + LOT2/Calibration_Registers) 自动递归检测
+        multi_lot_root = tmp_path / "Normal_Lot"
+        lot1_cal = multi_lot_root / "LOT1" / "Calibration_Registers"
+        lot2_cal = multi_lot_root / "LOT2" / "Calibration_Registers"
+        lot1_cal.mkdir(parents=True)
+        lot2_cal.mkdir(parents=True)
+        (lot1_cal / "000300020001-calibration-data.txt").write_text(
+            "5B 11\n5A 22\n58 33\n57 44\n55 00\n54 00\n", encoding="utf-8"
+        )
+        (lot2_cal / "000300020002-calibration-data.txt").write_text(
+            "5B AA\n5A BB\n58 CC\n57 DD\n55 00\n54 00\n", encoding="utf-8"
+        )
+        out4 = tmp_path / "out_multi_lot"
+        res_multi = CalibrationProcessor.batch_patch_register_files(
+            target_txt_files=[str(f1), str(f2)],
+            global_updates={"3d": "F1"},
+            per_chip_config_dir=str(multi_lot_root),
+            output_dir=str(out4),
+            in_place=False,
+        )
+        assert res_multi["modified_files"] == 2
+        assert res_multi["skipped_files"] == 0
+        assert "5b 11" in (out4 / "000300020001-after-calibration.txt").read_text(encoding="utf-8")
+        assert "5b AA" in (out4 / "000300020002-after-calibration.txt").read_text(encoding="utf-8")
+

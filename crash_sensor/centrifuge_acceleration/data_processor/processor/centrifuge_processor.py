@@ -340,12 +340,13 @@ class CentrifugeProcessor:
                 )
             return result
 
-        # 4. 自适应窗口尺寸与底噪估计
+        # 4. 自适应窗口尺寸与底噪估计 (修改16 261201-第6项: 适配短旋转时间/短稳态平台，防止 80g 短台阶被过宽窗口吞噬)
         if n >= 2000:
-            w_smooth = max(7, min(51, (n // 1500) * 2 + 1))
-            half_delta = max(30, min(400, n // 250))
-            std_win = max(15, min(201, (n // 800) * 2 + 1))
-            min_block_len = max(self.min_length, int(n * 0.025))
+            w_smooth = max(7, min(25, (n // 2500) * 2 + 1))
+            half_delta = max(25, min(140, n // 450))
+            std_win = max(15, min(81, (n // 1200) * 2 + 1))
+            # 允许短旋转时间的稳态平台低至 ~0.8% 总长度 (如 5 万点中 1000~2000 点的 80g 台阶)
+            min_block_len = max(self.min_length, min(350, int(n * 0.008)))
         else:
             w_smooth = max(3, min(self.window_size, n))
             half_delta = max(3, min(15, n // 35))
@@ -395,6 +396,39 @@ class CentrifugeProcessor:
         if not raw_blocks:
             raw_blocks.append((0, n))
 
+        # 6b. 若某超长候选区间将“真实平顶平台”与“超缓减速斜坡”连成一片 (如 7.5 万点慢减速导致短窗 step_delta < 门限)，
+        # 用 3x 宽跨距长窗差分对该块做二次切分，精准剥离平顶稳态核心并剔除慢减速尾巴！
+        if n >= 2000 and len(raw_blocks) > 1:
+            is_single_160g_tmp = (self.expected_step_counts == (1,))
+            split_drift_lim = max(2.0, 0.08 * sig_range) if is_single_160g_tmp else max(0.95, 0.025 * sig_range)
+            split_std_lim = max(8.0, 0.08 * sig_range) if is_single_160g_tmp else max(6.5, 0.04 * sig_range)
+            refined_blocks: List[Tuple[int, int]] = []
+            for s_idx, e_idx in raw_blocks:
+                blk_len = e_idx - s_idx
+                sub_arr = arr[s_idx:e_idx]
+                q_t = max(1, blk_len // 6)
+                blk_drift = abs(float(np.mean(sub_arr[:q_t])) - float(np.mean(sub_arr[-q_t:])))
+                blk_std = float(np.std(sub_arr))
+                if blk_len >= max(min_block_len * 2, 1000) and (blk_drift > split_drift_lim or blk_std > split_std_lim):
+                    long_half = min(max(250, half_delta * 3), max(50, blk_len // 6))
+                    long_delta = self._vectorized_step_delta(smoothed[s_idx:e_idx], long_half)
+                    long_thresh = max(0.35, min(delta_thresh, 0.0035 * sig_range))
+                    sub_steady = long_delta < long_thresh
+                    sub_pad = np.concatenate(([False], sub_steady, [False]))
+                    sub_tr = np.diff(sub_pad.astype(np.int8))
+                    sub_starts = np.where(sub_tr == 1)[0]
+                    sub_ends = np.where(sub_tr == -1)[0]
+                    found_sub = False
+                    for ss, ee in zip(sub_starts, sub_ends):
+                        if (ee - ss) >= min_block_len:
+                            refined_blocks.append((int(s_idx + ss), int(s_idx + ee)))
+                            found_sub = True
+                    if not found_sub:
+                        refined_blocks.append((s_idx, e_idx))
+                else:
+                    refined_blocks.append((s_idx, e_idx))
+            raw_blocks = refined_blocks
+
         # 7. 对每个候选稳态块裁剪首尾过渡沿，并进行平坦度 + Span <= 100 严格门禁校验
         candidate_plateaus = []
         is_single_160g_mode = (self.expected_step_counts == (1,))
@@ -403,6 +437,83 @@ class CentrifugeProcessor:
         else:
             drift_limit = max(3.5, 0.09 * sig_range) if is_single_160g_mode else max(2.5, 0.045 * sig_range)
         seg_std_limit = max(8.0, 0.08 * sig_range) if is_single_160g_mode else max(6.5, 0.04 * sig_range)
+
+        def _is_monotonic_ramp_artifact(
+            raw_s: int,
+            raw_e: int,
+            eff_s: int,
+            eff_e: int,
+            fq_m: float,
+            lq_m: float,
+            seg_drift: float,
+            seg_len: int,
+        ) -> bool:
+            """
+            判定候选区间是否属于离心机加/减速斜坡切片或缓慢减速尾部的量化台阶伪影:
+            1. 仅针对单调过渡段 (before > first >= last > after 或 before < first <= last < after)，
+               不会影响 0g 基线或 160g 峰值平台 (极值点两侧非单调)；
+            2. 斜坡切片: 内部斜率与外侧斜率相当 (inner_slope / flank_slope >= 0.30)；
+            3. 慢减速尾部 1-LSB 量化台阶伪影 (如 26->25->24 持续数百点):
+               外侧斜率在整段宽度上的预期变化量 flank_slope * block_len <= 3.0 LSB，
+               与真实保压平台 (即使 800 点短 80g 台阶也有 ~10 LSB 拐点突变) 存在数量级差距。
+            """
+            blk_len = max(1, raw_e - raw_s)
+            pad_w = max(120, min(1500, blk_len))
+            b_start = max(0, raw_s - pad_w)
+            a_end = min(n, raw_e + pad_w)
+            min_side_pts = max(120, blk_len // 2)
+
+            # 近右边界慢减速量化残段剔除 (如减速到 36.9 LSB 时提前停止采集，末尾仅剩 0~200 点，不依赖极短右侧计算斜率):
+            # 位于序列末端附近 (n - raw_e < min_side_pts)、占比小 (<6%) 且左侧单调缓慢逼近 (left_slope * blk_len <= 4.0 LSB)
+            if (raw_s - b_start) >= min_side_pts and (a_end - raw_e) < min_side_pts:
+                if blk_len < int(n * 0.06):
+                    before_m = float(np.mean(arr[b_start:raw_s]))
+                    left_slope = abs(fq_m - before_m) / max(1.0, (eff_s - raw_s) + (raw_s - b_start) * 0.5)
+                    if abs(fq_m) > max(5.0, 0.12 * sig_range):
+                        if (left_slope * blk_len) <= 4.0 or (
+                            seg_drift >= 0.35
+                            and left_slope > 1e-6
+                            and (seg_drift / max(1.0, seg_len * (5.0 / 6.0))) / left_slope >= 0.30
+                        ):
+                            return True
+                return False
+
+            if (raw_s - b_start) < min_side_pts and (a_end - raw_e) >= min_side_pts:
+                if blk_len < int(n * 0.06):
+                    after_m = float(np.mean(arr[raw_e:a_end]))
+                    right_slope = abs(after_m - lq_m) / max(1.0, (raw_e - eff_e) + (a_end - raw_e) * 0.5)
+                    if abs(lq_m) > max(5.0, 0.12 * sig_range):
+                        if (right_slope * blk_len) <= 4.0 or (
+                            seg_drift >= 0.35
+                            and right_slope > 1e-6
+                            and (seg_drift / max(1.0, seg_len * (5.0 / 6.0))) / right_slope >= 0.30
+                        ):
+                            return True
+                return False
+
+            if raw_s <= b_start or a_end <= raw_e:
+                return False
+
+            before_m = float(np.mean(arr[b_start:raw_s]))
+            after_m = float(np.mean(arr[raw_e:a_end]))
+            mono_down = (before_m > fq_m + 0.15) and (fq_m >= lq_m - 0.15) and (lq_m > after_m + 0.15)
+            mono_up = (before_m < fq_m - 0.15) and (fq_m <= lq_m + 0.15) and (lq_m < after_m - 0.15)
+            if not (mono_down or mono_up):
+                return False
+
+            inner_span_pts = max(1.0, seg_len * (5.0 / 6.0))
+            inner_slope = seg_drift / inner_span_pts
+            left_slope = abs(fq_m - before_m) / max(1.0, (eff_s - raw_s) + (raw_s - b_start) * 0.5)
+            right_slope = abs(after_m - lq_m) / max(1.0, (raw_e - eff_e) + (a_end - raw_e) * 0.5)
+            flank_slope = 0.5 * (left_slope + right_slope)
+
+            if flank_slope <= 1e-6:
+                return True
+            if seg_drift >= 0.35 and (inner_slope / flank_slope) >= 0.30:
+                return True
+            if (flank_slope * blk_len) <= 3.0:
+                return True
+            return False
 
         for s_idx, e_idx in raw_blocks:
             block_len = e_idx - s_idx
@@ -437,17 +548,12 @@ class CentrifugeProcessor:
             if len(raw_blocks) > 1 and (drift > drift_limit or seg_std > seg_std_limit):
                 continue
 
-            # 连续斜坡切片剔除 (防止低幅值长降速斜坡因整型量化出现 500 点伪平台)
-            if n >= 2000 and len(raw_blocks) > 1 and len(steady_points) < int(n * 0.045) and drift >= 0.45:
-                pad_w = max(50, min(400, len(steady_points) // 2))
-                b_start = max(0, eff_start - pad_w)
-                a_end = min(n, eff_end + pad_w)
-                if eff_start > b_start and a_end > eff_end:
-                    before_m = float(np.mean(arr[b_start:eff_start]))
-                    after_m = float(np.mean(arr[eff_end:a_end]))
-                    # 若前段 -> 首1/6 -> 尾1/6 -> 后段呈严格单调变化，说明处于连续加/减速斜坡而非真正稳态平台
-                    if (before_m > first_q_m > last_q_m > after_m) or (before_m < first_q_m < last_q_m < after_m):
-                        continue
+            # 连续斜坡切片与慢减速尾部 1-LSB 量化台阶伪影剔除 (不限制长度上限，彻底消除 7~8 万点减速段误检)
+            if n >= 2000 and len(raw_blocks) > 1:
+                if _is_monotonic_ramp_artifact(
+                    s_idx, e_idx, eff_start, eff_end, first_q_m, last_q_m, drift, len(steady_points)
+                ):
+                    continue
 
             m = self._robust_trimmed_mean(steady_points)
             candidate_plateaus.append({
@@ -455,6 +561,8 @@ class CentrifugeProcessor:
                 "end": int(orig_indices[eff_end - 1] + 1),
                 "c_start": int(eff_start),
                 "c_end": int(eff_end),
+                "raw_start": int(s_idx),
+                "raw_end": int(e_idx),
                 "count": int(len(steady_points)),
                 "mean": m,
                 "std": seg_std,
@@ -462,7 +570,7 @@ class CentrifugeProcessor:
                 "abs_mean": abs(m),
             })
 
-        # 8. 智能缝合同级被微弱抖动切碎的相邻平台 (修复 S1:-24.3 与 S2:-24.8、S1:-27.2 与 S2:-27.2 重复切分问题)
+        # 8. 智能缝合同级被微弱抖动切碎的相邻平台 (修复 S1:-24.3 与 S2:-24.8 重复切分，并严禁沿减速斜坡链式合并)
         merged_plateaus = []
         merge_val_tol = max(3.0, min(12.0, 0.065 * sig_range))
         merge_gap_tol = max(15, int(n * 0.08))
@@ -475,8 +583,9 @@ class CentrifugeProcessor:
                 gap_len = p["c_start"] - prev["c_end"]
                 if val_diff <= merge_val_tol and gap_len <= merge_gap_tol:
                     # 校验两段中间的空隙没有离开当前台阶 (防止把隔着其他台阶或零位的两段误合并)
+                    gap_ok = False
                     if gap_len <= 0:
-                        should_merge = True
+                        gap_ok = True
                     else:
                         gap_vals = arr[prev["c_end"] : p["c_start"]]
                         gap_med = float(np.median(gap_vals))
@@ -484,12 +593,24 @@ class CentrifugeProcessor:
                         if abs(gap_med - prev["mean"]) <= max(5.0, merge_val_tol * 1.5) and (
                             not self.max_jump_span or gap_span <= self.max_jump_span
                         ):
+                            gap_ok = True
+                    if gap_ok:
+                        # 合并后平坦度门禁: 严禁把缓慢减速斜坡上相邻的 1-LSB 量化段链式合并成 8000 点假斜坡平台！
+                        cand_seg = arr[prev["c_start"] : p["c_end"]]
+                        if self.steady_points_max > 0:
+                            cand_seg = cand_seg[: self.steady_points_max]
+                        q_m = max(1, len(cand_seg) // 6)
+                        m_drift = abs(float(np.mean(cand_seg[:q_m])) - float(np.mean(cand_seg[-q_m:])))
+                        m_std = float(np.std(cand_seg))
+                        if m_drift <= drift_limit and m_std <= seg_std_limit:
                             should_merge = True
 
             if should_merge:
                 prev = merged_plateaus[-1]
                 new_c_start = prev["c_start"]
                 new_c_end = p["c_end"]
+                new_raw_start = prev.get("raw_start", new_c_start)
+                new_raw_end = p.get("raw_end", new_c_end)
                 seg = arr[new_c_start:new_c_end]
                 if self.steady_points_max > 0:
                     seg = seg[: self.steady_points_max]
@@ -499,6 +620,8 @@ class CentrifugeProcessor:
                     "end": int(orig_indices[new_c_end - 1] + 1),
                     "c_start": new_c_start,
                     "c_end": new_c_end,
+                    "raw_start": new_raw_start,
+                    "raw_end": new_raw_end,
                     "count": int(len(seg)),
                     "mean": new_m,
                     "std": float(np.std(seg)),
@@ -507,6 +630,68 @@ class CentrifugeProcessor:
                 }
             else:
                 merged_plateaus.append(p)
+
+        # 8b. 合并后复检单调斜坡伪影，防止多段微小减速量化块缝合后漏网
+        if n >= 2000 and len(merged_plateaus) > 1:
+            filtered_merged = []
+            for p in merged_plateaus:
+                seg = arr[p["c_start"] : p["c_end"]]
+                q_m = max(1, len(seg) // 6)
+                fq_m = float(np.mean(seg[:q_m]))
+                lq_m = float(np.mean(seg[-q_m:]))
+                m_drift = abs(fq_m - lq_m)
+                if _is_monotonic_ramp_artifact(
+                    p.get("raw_start", p["c_start"]),
+                    p.get("raw_end", p["c_end"]),
+                    p["c_start"],
+                    p["c_end"],
+                    fq_m,
+                    lq_m,
+                    m_drift,
+                    len(seg),
+                ):
+                    continue
+                filtered_merged.append(p)
+            if filtered_merged:
+                merged_plateaus = filtered_merged
+
+        # 8c. 峰值后滑行减速斜坡残留剔除:
+        # 离心机实测台阶均在升速至峰值平台 (160g) 之前或峰值处产生；峰值之后同号缓慢滑行下降段上出现的短小量化块
+        # (长度明显短于峰值且 < 6% 总长，且峰值到该段之间平滑单调衰减无回零重升) 一律视为减速伪影剔除。
+        if n >= 2000 and len(merged_plateaus) > 1:
+            peak_p = max(merged_plateaus, key=lambda x: x["abs_mean"])
+            peak_abs = peak_p["abs_mean"]
+            if peak_abs > max(10.0, 0.25 * sig_range):
+                cleaned_post_peak = []
+                for p in merged_plateaus:
+                    is_post_peak_stub = False
+                    if (
+                        p is not peak_p
+                        and p["c_start"] > peak_p["c_end"]
+                        and (p["mean"] * peak_p["mean"] > 0)
+                        and p["abs_mean"] >= max(5.0, 0.14 * peak_abs)
+                        and p["abs_mean"] < peak_abs * 0.92
+                        and p["count"] < max(int(n * 0.06), int(peak_p["count"] * 0.65))
+                    ):
+                        # 校验 peak_p -> p 之间是否平滑滑行减速 (未跌过 0g 再重新爬坡)
+                        mid_seg = arr[peak_p["c_end"] : p["c_start"]]
+                        if len(mid_seg) >= 100:
+                            s_sign = 1.0 if peak_p["mean"] >= 0 else -1.0
+                            signed_mid = mid_seg * s_sign
+                            p_signed = p["mean"] * s_sign
+                            peak_signed = peak_p["mean"] * s_sign
+                            # 滑行段基本保持在 [p_signed - 4, peak_signed + 4] 之间且呈单调下降趋势
+                            if (
+                                float(np.percentile(signed_mid, 2)) >= p_signed - 4.0
+                                and float(np.percentile(signed_mid, 98)) <= peak_signed + 4.0
+                                and float(np.mean(signed_mid[: max(1, len(signed_mid) // 4)]))
+                                > float(np.mean(signed_mid[-max(1, len(signed_mid) // 4) :])) + 2.0
+                            ):
+                                is_post_peak_stub = True
+                    if not is_post_peak_stub:
+                        cleaned_post_peak.append(p)
+                if cleaned_post_peak:
+                    merged_plateaus = cleaned_post_peak
 
         if not merged_plateaus:
             if self.expected_step_counts:
@@ -1032,8 +1217,10 @@ class CentrifugeProcessor:
         plateau_res: Dict[str, Any],
         title: str,
         output_path: str,
+        step_only_pass: bool = False,
+        fail_tag: Optional[str] = None,
     ):
-        """生成单轴原始波形与自适应台阶识别标注图 (自动过滤 |码值|>480 干扰显示，突出真实台阶与异常标识)"""
+        """生成单轴原始波形与自适应台阶识别标注图 (自动过滤 |码值|>480 干扰显示，突出真实台阶与状态标识)"""
         arr = np.asarray(series, dtype=float)
         if len(arr) == 0:
             return
@@ -1073,11 +1260,27 @@ class CentrifugeProcessor:
                 fontweight="bold",
             )
 
-        if plateau_res.get("is_fault"):
-            title = f"{title} [FAIL: 异常跳变/重启]"
+        if fail_tag:
+            title = f"{title} [FAIL: {fail_tag}]"
+            title_color = "#C62828"
+        elif step_only_pass:
+            has_step = len(plateau_res.get("nonzero_plateaus", [])) >= 1
+            if has_step:
+                title = f"{title} [PASS]"
+                title_color = "#2E7D32"
+            else:
+                title = f"{title} [FAIL: 无有效台阶]"
+                title_color = "#C62828"
+        else:
+            if plateau_res.get("is_fault"):
+                title = f"{title} [FAIL: 异常跳变/重启]"
+                title_color = "#C62828"
+            else:
+                title = f"{title} [PASS]"
+                title_color = "#2E7D32"
 
         plt.axhline(y=0, color="#607D8B", linestyle="--", linewidth=0.8, alpha=0.7)
-        plt.title(title, color="#C62828" if plateau_res.get("is_fault") else "#000000")
+        plt.title(title, color=title_color)
         plt.xlabel("点的个数 (Sample Points)")
         plt.ylabel("码值 (LSB)")
         plt.legend(loc="best", fontsize=9)

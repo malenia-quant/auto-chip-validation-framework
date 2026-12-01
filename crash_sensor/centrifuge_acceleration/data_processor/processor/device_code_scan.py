@@ -91,17 +91,33 @@ class CG904DataParser:
     def _decode_mfg_date(self, year_2digit: int, week_num: int, day_of_week: int) -> tuple:
         """
         开发人员: mozial
-        功能: 按照美式规则（周日为起点，第零周为1月1日至首个周日前），将 年-周-天 还原为真实 YYYY-MM-DD 日期。
+        功能: 按照 1-based 美式周规则 (与 Excel WEEKNUM(date, 1) 及产线烧录上位机一致:
+              1 月 1 日所在周为第 1 周，0=周日, 1=周一..6=周六; 兼容 day_of_week=7 作为周日),
+              将 年-周-天 还原为真实 YYYY-MM-DD 日期。
+        示例: CFG28 = 0x3584 -> 2026年 第48周 星期4 -> 2026-11-26 (原 %U 将 1月1~3日算作第0周导致偏晚1周变成 12-03)
         返回: (formatted_date_str: str, debug_str: str)
         """
         full_year = 2000 + year_2digit
         debug_str = f"20{year_2digit:02d}年 第{week_num}周 星期{day_of_week}"
 
         try:
-            # %U: 一年中的周数（00-53），以星期日为一周的开始，第一个星期日之前的天数算在第 0 周
-            # %w: 星期几，0 表示星期日，6 表示星期六
-            date_str = f"{full_year} {week_num:02d} {day_of_week}"
-            calc_date = datetime.datetime.strptime(date_str, "%Y %U %w").date()
+            if not (1 <= week_num <= 54) or not (0 <= day_of_week <= 7):
+                # 兜底兼容 0 周
+                if week_num == 0 and 0 <= day_of_week <= 6:
+                    calc_date = datetime.datetime.strptime(f"{full_year} 00 {day_of_week}", "%Y %U %w").date()
+                    return calc_date.strftime("%Y-%m-%d"), debug_str
+                return "日期解析异常", debug_str
+
+            jan1 = datetime.date(full_year, 1, 1)
+            # Python weekday(): Mon=0..Sun=6 -> 转换为 Sun=0, Mon=1..Sat=6
+            jan1_sun0 = (jan1.weekday() + 1) % 7
+            week1_sunday = jan1 - datetime.timedelta(days=jan1_sun0)
+
+            if day_of_week == 7:
+                # 兼容 ISO 1..7 星期编码 (7=周日，位于该周末尾)
+                calc_date = week1_sunday + datetime.timedelta(weeks=week_num, days=0)
+            else:
+                calc_date = week1_sunday + datetime.timedelta(weeks=week_num - 1, days=day_of_week)
             return calc_date.strftime("%Y-%m-%d"), debug_str
         except ValueError:
             return "日期解析异常", debug_str
@@ -268,13 +284,28 @@ class CG904DataParser:
                 )
             print("-" * 120)
 
-        # 导出结果至 CSV 文件
+        # 导出结果至 CSV 文件 (防 Excel/WPS 32位UID科学计数法截断 + 全表居左文本保护)
         if results:
+            import re as _re
             fieldnames = list(results[0].keys())
+            safe_results = []
+            for r in results:
+                sr = {}
+                for k in fieldnames:
+                    s_val = "" if r.get(k) is None else str(r.get(k)).strip()
+                    if s_val and s_val != "-" and (
+                        _re.fullmatch(r"[+-]?\d+(\.\d+)?%?", s_val)
+                        or _re.fullmatch(r"[+-]?\d+(\.\d+)?[Ee][+-]?\d+", s_val)
+                        or _re.fullmatch(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}(\s+\d{1,2}:\d{2}(:\d{2})?)?", s_val)
+                    ):
+                        sr[k] = f"\t{s_val}"
+                    else:
+                        sr[k] = s_val
+                safe_results.append(sr)
             with open(self.output_file, mode="w", encoding="utf-8-sig", newline="") as outfile:
                 writer = csv.DictWriter(outfile, fieldnames=fieldnames)
                 writer.writeheader()
-                writer.writerows(results)
+                writer.writerows(safe_results)
             print(f"\n[完成] 完整结构化结果已输出至: {self.output_file}")
 
 

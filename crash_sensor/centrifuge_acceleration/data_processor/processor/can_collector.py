@@ -77,10 +77,12 @@ class ZLGCanCollector:
                 pass
 
     def stop_capture(self):
-        """发送停止采集信号，通知采集子进程平稳落盘并释放硬件资源"""
+        """
+        发送停止采集信号 (修改16 261201-第3项):
+        仅置位 stop_event，由 capture() 主循环第一时间唤醒并统一执行 _safe_send_stop 与平稳落盘，
+        彻底消除点击【停止采集】瞬间与 capture() 轮询 proc.poll() 竞态导致的“退出码: 0 异常终止”误报！
+        """
         self.stop_event.set()
-        with self._lock:
-            self._safe_send_stop(self.current_proc)
 
     def cleanup(self):
         """强制释放并清理任何残留的 CAN 采集子进程，防止 USB 硬件独占"""
@@ -236,6 +238,27 @@ class ZLGCanCollector:
 
         return max(files, key=os.path.getmtime)
 
+    def get_active_live_csv(self) -> Optional[str]:
+        """
+        获取当前正在实时写入的 CSV 文件路径 (供采集中直接点击 ID Check 使用):
+        1. 优先返回子进程上报的 [LIVE_CSV] 实时路径；
+        2. 其次返回本次采集绑定的目标 expected_csv_path；
+        3. 兜底兼容旧版 zcanpro_canfd200u.py：若底层脚本未同步更新仍写入 pz_test_data/CAN_Record_*.csv，
+           自动检出该实时文件，确保无需停止采集即可直接 ID Check！
+        """
+        live_p = getattr(self, "active_live_csv", None)
+        if live_p and os.path.exists(live_p):
+            return live_p
+        exp_p = getattr(self, "active_expected_csv", None)
+        if exp_p and os.path.exists(exp_p):
+            return exp_p
+        start_ts = getattr(self, "capture_start_time", None)
+        if start_ts is not None:
+            fallback = self.get_latest_csv(after_timestamp=start_ts)
+            if fallback and os.path.exists(fallback):
+                return os.path.abspath(fallback)
+        return None
+
     def capture(
         self,
         duration_sec: Optional[float] = None,
@@ -291,6 +314,10 @@ class ZLGCanCollector:
             expected_csv_path = os.path.abspath(os.path.join(target_dir, target_filename))
             cmd.extend(["--output", expected_csv_path])
 
+        self.capture_start_time = capture_start_time
+        self.active_expected_csv = expected_csv_path
+        self.active_live_csv = None
+
         # 辅助多编码自适应解码函数，彻底根绝 Windows 跨进程管道乱码
         def _decode_bytes(raw_bytes: bytes) -> str:
             for enc in ("utf-8", "gb18030", "gbk", "cp936"):
@@ -327,6 +354,10 @@ class ZLGCanCollector:
                     clean_l = _decode_bytes(line_bytes).strip()
                     if clean_l:
                         captured_output_lines.append(clean_l)
+                        if clean_l.startswith("[LIVE_CSV]"):
+                            live_p = clean_l[len("[LIVE_CSV]"):].strip()
+                            if live_p:
+                                self.active_live_csv = os.path.abspath(live_p)
                         # 实时转发所有有意义的日志给 GUI 日志视窗
                         _log(f" [CAN硬件] {clean_l}")
                 proc.stdout.close()
@@ -336,10 +367,12 @@ class ZLGCanCollector:
         reader_t = threading.Thread(target=_read_stdout, daemon=True)
         reader_t.start()
 
-        # 实时循环监测，支持人工点击停止按钮
+        # 实时循环监测，支持人工点击停止按钮 (使用 stop_event.wait 毫秒级响应，消除 sleep 竞态误报)
         ref_duration = float(duration_sec) if duration_sec and duration_sec > 0 else 60.0
         while not self.stop_event.is_set():
-            time.sleep(0.2)
+            # 若用户在等待期间触发 stop_event，立即跳出进入正常停机落盘流程
+            if self.stop_event.wait(timeout=0.1):
+                break
             elapsed = time.time() - capture_start_time
             if progress_callback:
                 try:
@@ -347,10 +380,17 @@ class ZLGCanCollector:
                 except Exception:
                     pass
 
-            # 检查子进程是否提前退出了 (例如打不开硬件设备)
+            # 再次确认是否为人工停止触发，严禁将正常停止退出误判为异常终止
+            if self.stop_event.is_set():
+                break
+
+            # 检查子进程是否提前退出了 (例如打不开硬件设备或驱动异常)
             if proc.poll() is not None:
                 exit_code = proc.returncode
                 reader_t.join(timeout=1)
+                # 兜底: 若子进程正常退出 (退出码 0) 且已收到停止信号，按正常结束处理
+                if exit_code == 0 and self.stop_event.is_set():
+                    break
                 err_detail = "\n".join(captured_output_lines[-10:])
                 raise CanCaptureError(
                     f"ZLG 采集进程在结束前异常终止 (退出码: {exit_code})！\n"
@@ -363,18 +403,18 @@ class ZLGCanCollector:
                 _log(f"[*] 已达到预定最大采集时长 ({duration_sec:.1f}s)，自动停止采集。")
                 break
 
-        _log("[*] 正在向采集进程发送平稳停止信号并等待数据完全落盘...")
+        _log("[*] 正在向采集进程发送平稳停止信号并等待实时数据完全落盘...")
 
         with self._lock:
             self._safe_send_stop(proc)
 
-        # 等待其 finally 流程执行完毕 (允许最多 10.0 秒供异步 CSV 写入线程写盘及硬件复位)
+        # 等待其 finally 流程执行完毕 (允许最多 15.0 秒供实时 CSV 尾帧刷盘及 USBCANFD 硬件彻底复位)
         if proc.poll() is None:
             try:
-                proc.wait(timeout=10.0)
-                _log(" [+] CAN 采集进程平稳终止，硬件资源与所有缓存数据已安全落盘释放。")
+                proc.wait(timeout=15.0)
+                _log(" [+] CAN 采集进程平稳终止，硬件通道与实时 CSV 数据已安全落盘释放。")
             except subprocess.TimeoutExpired:
-                _log(" [!] 警告: CAN 采集进程清理超时 (10s)，正在强制终止...")
+                _log(" [!] 警告: CAN 采集进程清理超时 (15s)，正在强制终止...")
                 proc.kill()
                 proc.wait()
 
@@ -382,6 +422,8 @@ class ZLGCanCollector:
             self.current_proc = None
 
         reader_t.join(timeout=2)
+        # 硬件句柄释放缓冲，避免 Axis1 刚停止立刻启动 Axis2 时 Windows USB 驱动尚未完全释放通道
+        time.sleep(0.3)
 
         # 查找生成的 CSV 报文文件
         _log("[*] 正在核验落盘的原始 CANFD CSV 记录文件...")

@@ -91,12 +91,14 @@ elif isinstance(DISPLAY_MODE, str):
 # 当选择 "interval" 模式时，每个周期内最多打印的帧数
 MAX_PRINT_PER_PERIOD = 3
 
-# 终端打印同步锁、数据缓冲、全局接收计数器与采集启动时间
+# 终端打印同步锁、轻量统计变量、全局接收计数器与采集启动时间 (O(1) 内存，避免高帧率列表堆积引发卡顿)
 print_buffer_lock = threading.Lock()
-pending_prints = []
+period_frame_count = 0
+latest_sample_str = ""
 initial_print_count = 0
 MAX_INITIAL_PRINTS = 3
 global_received_count = 0
+global_written_count = 0
 capture_proc_start_time = time.time()
 # ===================================================
 
@@ -109,8 +111,9 @@ enable_bus_usage = 0  # 总线利用率上报标识
 data_queue = queue.Queue()
 
 
-# [新增功能模块] CSV 异步写入线程
+# [实时落盘模块] CSV 实时批量流式写入线程 (随收随写随 flush，避免测试结束才集中落盘导致阻塞/超时)
 def csv_writer_thread(custom_output_path=None):
+    global global_written_count
     if custom_output_path:
         full_path = os.path.abspath(custom_output_path)
         os.makedirs(os.path.dirname(full_path), exist_ok=True)
@@ -124,87 +127,120 @@ def csv_writer_thread(custom_output_path=None):
 
     with open(full_path, 'w', newline='', encoding='utf-8') as f:
         writer = csv.writer(f)
-        # 写入 CSV 表头
+        # 写入 CSV 表头并立即落盘 + fsync，确保采集启动即生成实时可读文件
         writer.writerow(['Timestamp', 'Channel', 'CAN_Type', 'Direction', 'ID', 'Frame_Type', 'Frame_Format', 'DLC_Len',
                          'Data_Hex'])
         f.flush()
+        try:
+            os.fsync(f.fileno())
+        except Exception:
+            pass
+        print(f"[LIVE_CSV] {full_path}", flush=True)
 
-        flush_interval = 0.5
+        flush_interval = 0.1  # 每 100ms 或每批最多 500 帧立即实时刷盘，消除结尾落盘堆积
         last_flush = time.time()
         while thread_flag or not data_queue.empty():
             try:
-                # 设置超时，避免主线程退出时该线程死锁
-                row = data_queue.get(timeout=0.2)
-                writer.writerow(row)
-                now = time.time()
-                if now - last_flush >= flush_interval:
-                    f.flush()
-                    last_flush = now
+                first_row = data_queue.get(timeout=0.1)
             except queue.Empty:
                 continue
+
+            batch = [first_row]
+            # 批量非阻塞排空当前队列中已有帧，显著提高写盘吞吐率并防止队列积压
+            for _ in range(499):
+                try:
+                    batch.append(data_queue.get_nowait())
+                except queue.Empty:
+                    break
+
+            writer.writerows(batch)
+            global_written_count += len(batch)
+
+            # 修改16 261201-第5项: 若本批包含 0x1xx 器件 ID 帧，立即 flush + fsync 落盘，保证采集中点击 ID Check 毫秒级读到全部器件
+            has_id_frame = any(
+                isinstance(r[4], str) and r[4].lower().startswith("0x1") and len(r[4]) == 5
+                for r in batch
+            )
+            now = time.time()
+            if has_id_frame or len(batch) >= 50 or (now - last_flush >= flush_interval) or not thread_flag:
+                f.flush()
+                if has_id_frame:
+                    try:
+                        os.fsync(f.fileno())
+                    except Exception:
+                        pass
+                last_flush = now
+
         f.flush()
-    print(f"所有缓冲数据已保存至文件: {full_path} (累计捕获帧数: {global_received_count})", flush=True)
+    print(f"所有缓冲数据已保存至文件: {full_path} (累计捕获: {global_received_count} 帧, 已实时落盘: {global_written_count} 帧)", flush=True)
     sys.stdout.flush()
 
 
 # [新增功能模块] 实时数据分流处理与终端打印控制
 def log_and_queue_frame(timestamp, chnl_str, can_type, direction, can_id, frame_type, frame_format, dlc, data):
-    global initial_print_count, global_received_count
-    # 1. 存入 CSV 写入队列（无论何种显示模式，都在后台完整记录）
+    global initial_print_count, global_received_count, period_frame_count, latest_sample_str
+    # 1. 立即投入实时 CSV 写入队列（无论何种显示模式，都在后台实时落盘）
     data_queue.put([timestamp, chnl_str, can_type, direction, can_id, frame_type, frame_format, dlc, data])
     global_received_count += 1
-    
+
     # 2. 实时终端显示控制
     if DISPLAY_MODE == "mute":
         return
-        
-    log_str = f"[{timestamp}] {chnl_str} {can_type:<8} {direction} ID:{can_id:<10} {frame_type} {frame_format} DLC:{dlc:<2} Data: {data}"
-    
+
     if DISPLAY_MODE == "always":
+        log_str = f"[{timestamp}] {chnl_str} {can_type:<8} {direction} ID:{can_id:<10} {frame_type} {frame_format} DLC:{dlc:<2} Data: {data}"
         with print_lock:
-            print(log_str)
-            sys.stdout.flush()
+            print(log_str, flush=True)
     elif DISPLAY_MODE == "interval":
         with print_buffer_lock:
-            # 最开始运行的时候实时输出一次，显示通信握手成功
             if initial_print_count < MAX_INITIAL_PRINTS:
+                log_str = f"[{timestamp}] {chnl_str} {can_type:<8} {direction} ID:{can_id:<10} {frame_type} {frame_format} DLC:{dlc:<2} Data: {data}"
                 initial_print_count += 1
                 if initial_print_count == 1:
-                    print("\n--- [CAN 实时数据监控] 成功捕获首批数据： ---")
-                print(f"[CAN首批握手] {log_str}")
-                sys.stdout.flush()
+                    print("\n--- [CAN 实时数据监控] 成功捕获首批数据： ---", flush=True)
+                print(f"[CAN首批握手] {log_str}", flush=True)
                 if initial_print_count == MAX_INITIAL_PRINTS:
-                    print(f"... 首批握手帧接收成功，后续每 {DISPLAY_INTERVAL}s 汇总抽样输出最新数据\n")
-                    sys.stdout.flush()
+                    print(f"... 首批握手帧接收成功，数据正在实时写入 CSV，后续每 {DISPLAY_INTERVAL}s 汇总抽样输出\n", flush=True)
             else:
-                # 放入缓冲，用于周期汇总
-                pending_prints.append(log_str)
+                # 仅计数 + 记录最新抽样 (每 100 帧或首帧格式化一次，大幅降低高频采集时的 CPU/GIL 负担)
+                period_frame_count += 1
+                if period_frame_count == 1 or (period_frame_count % 100 == 0):
+                    latest_sample_str = f"[{timestamp}] {chnl_str} {can_type:<8} {direction} ID:{can_id:<10} {frame_type} {frame_format} DLC:{dlc:<2} Data: {data}"
 
 
 # [新增功能模块] 周期性终端汇总打印线程
 def periodic_printer_thread():
+    global period_frame_count, latest_sample_str
     while thread_flag:
         sleep_elapsed = 0.0
         while thread_flag and sleep_elapsed < DISPLAY_INTERVAL:
             time.sleep(0.1)
             sleep_elapsed += 0.1
-            
+
         if not thread_flag:
             break
-            
+
         with print_buffer_lock:
-            total_period_count = len(pending_prints)
-            if total_period_count > 0:
-                latest_sample = pending_prints[-1]
+            total_period_count = period_frame_count
+            sample_snapshot = latest_sample_str
+            period_frame_count = 0
+
+        if total_period_count > 0:
+            with print_lock:
+                print(
+                    f"[CAN实时监控] 过去 {DISPLAY_INTERVAL}s 接收 {total_period_count} 帧 "
+                    f"(累计: {global_received_count} 帧, 已实时落盘: {global_written_count} 帧) | 最新抽样: {sample_snapshot}",
+                    flush=True,
+                )
+        else:
+            elapsed_total = time.time() - capture_proc_start_time
+            if global_received_count == 0 and elapsed_total >= 2.0:
                 with print_lock:
-                    print(f"[CAN实时监控] 过去 {DISPLAY_INTERVAL}s 接收 {total_period_count} 帧 (累计: {global_received_count} 帧) | 最新抽样: {latest_sample}", flush=True)
-                pending_prints.clear()
-            else:
-                # 若当前没有任何帧接收到，且已经启动 > 2 秒，给出明确的提示预警
-                elapsed_total = time.time() - capture_proc_start_time
-                if global_received_count == 0 and elapsed_total >= 2.0:
-                    with print_lock:
-                        print(f"[CAN总线监控] [警告] 总线静默，当前仍未接收到任何 CAN 帧 (已等待 {int(elapsed_total)}s)！请确认: 1. 离心机/被测器件是否已上电；2. CAN_H/CAN_L 物理接线与终端电阻。", flush=True)
+                    print(
+                        f"[CAN总线监控] [警告] 总线静默，当前仍未接收到任何 CAN 帧 (已等待 {int(elapsed_total)}s)！"
+                        f"请确认: 1. 离心机/被测器件是否已上电；2. CAN_H/CAN_L 物理接线与终端电阻。",
+                        flush=True,
+                    )
 
 
 # 读取设备信息
@@ -219,24 +255,19 @@ def Read_Device_Info(device_handle):
     return can_number
 
 
-# 接收线程
+# 接收线程 (高吞吐连续排空 USBCANFD 硬件 FIFO，防止 Axis1->Axis2 连续测试时硬件缓存阻塞)
 def receive_thread(device_handle, chn_handle):
-    # 方便打印对齐 --无实际作用
-    CANType_width = len("CANFD加速    ")
-    id_width = len(hex(0x1FFFFFFF))
-
     while thread_flag:
         try:
-            time.sleep(0.005)
+            got_any = False
+
             rcv_num = zcanlib.GetReceiveNum(chn_handle, ZCAN_TYPE_CAN)  # CAN
             if rcv_num:
-                if rcv_num > 100:
-                    rcv_msg, rcv_num = zcanlib.Receive(chn_handle, 100, 100)
-                else:
-                    rcv_msg, rcv_num = zcanlib.Receive(chn_handle, rcv_num, 100)
-                if rcv_msg:
+                got_any = True
+                read_cnt = min(rcv_num, 1000)
+                rcv_msg, rcv_num = zcanlib.Receive(chn_handle, read_cnt, 50)
+                if rcv_msg and rcv_num:
                     for msg in rcv_msg[:rcv_num]:
-                        can_type = "CAN   "
                         frame = msg.frame
                         direction = "TX" if frame._pad & 0x20 else "RX"
                         frame_type = "扩展帧" if frame.can_id & (1 << 31) else "标准帧"
@@ -250,48 +281,51 @@ def receive_thread(device_handle, chn_handle):
                             dlc = frame.can_dlc
                             data = " ".join([f"{num:02X}" for num in frame.data[:dlc]])
 
-                        log_and_queue_frame(msg.timestamp, f"CAN{chn_handle & 0xFF}", can_type.strip(), direction, can_id, frame_type, frame_format, dlc, data)
+                        log_and_queue_frame(msg.timestamp, f"CAN{chn_handle & 0xFF}", "CAN", direction, can_id, frame_type, frame_format, dlc, data)
 
             rcv_canfd_num = zcanlib.GetReceiveNum(chn_handle, ZCAN_TYPE_CANFD)  # CANFD
             if rcv_canfd_num:
-                if rcv_canfd_num > 100:
-                    rcv_canfd_msgs, rcv_canfd_num = zcanlib.ReceiveFD(chn_handle, 100, 100)
-                else:
-                    rcv_canfd_msgs, rcv_canfd_num = zcanlib.ReceiveFD(chn_handle, rcv_canfd_num, 100)
-                if rcv_canfd_msgs:
+                got_any = True
+                read_cnt = min(rcv_canfd_num, 1000)
+                rcv_canfd_msgs, rcv_canfd_num = zcanlib.ReceiveFD(chn_handle, read_cnt, 50)
+                if rcv_canfd_msgs and rcv_canfd_num:
                     for msg in rcv_canfd_msgs[:rcv_canfd_num]:
                         frame = msg.frame
-                        brs = "加速" if frame.flags & 0x1 else "   "
+                        brs = "加速" if frame.flags & 0x1 else ""
                         can_type = "CANFD" + brs
                         direction = "TX" if frame.flags & 0x20 else "RX"
                         frame_type = "扩展帧" if frame.can_id & (1 << 31) else "标准帧"
-                        frame_format = "远程帧" if frame.can_id & (1 << 30) else "数据帧"  # CANFD没有远程帧
+                        frame_format = "远程帧" if frame.can_id & (1 << 30) else "数据帧"
                         can_id = hex(frame.can_id & 0x1FFFFFFF)
                         data = " ".join([f"{num:02X}" for num in frame.data[:frame.len]])
 
-                        log_and_queue_frame(msg.timestamp, f"CAN{chn_handle & 0xFF}", can_type.strip(), direction, can_id, frame_type, frame_format, frame.len, data)
+                        log_and_queue_frame(msg.timestamp, f"CAN{chn_handle & 0xFF}", can_type, direction, can_id, frame_type, frame_format, frame.len, data)
 
-            rcv_merge_num = zcanlib.GetReceiveNum(device_handle, ZCAN_TYPE_MERGE)  # CANFD
-            if rcv_merge_num:
-                if rcv_merge_num > 100:
-                    rcv_merger_msgs, rcv_merge_num = zcanlib.ReceiveData(device_handle, 100, 100)
-                else:
-                    rcv_merger_msgs, rcv_merge_num = zcanlib.ReceiveData(device_handle, rcv_merge_num, 100)
-                if rcv_merger_msgs:
-                    for msg in rcv_merger_msgs[:rcv_merge_num]:
-                        if msg.dataType == ZCAN_DT_ZCAN_CAN_CANFD_DATA:
-                            flag = msg.zcanfddata.flag
-                            frame = msg.zcanfddata.frame
-                            type = "CANFD" if flag.frameType else "CAN"
-                            brs = "加速" if (frame.flags & 0x1) else "   "
-                            can_type = type + brs
-                            direction = "TX" if msg.zcanfddata.flag.txEchoed else "RX"
-                            frame_type = "扩展帧" if frame.can_id & (1 << 31) else "标准帧"
-                            frame_format = "远程帧" if frame.can_id & (1 << 30) else "数据帧"
-                            can_id = frame.can_id & 0x1FFFFFFF
-                            data = " ".join([f"{num:02X}" for num in frame.data[:frame.len]])
+            # 仅在启用合并接收模式时轮询 MERGE 队列，避免双通道线程争抢设备锁造成阻塞
+            if enable_merge_receive == 1:
+                rcv_merge_num = zcanlib.GetReceiveNum(device_handle, ZCAN_TYPE_MERGE)
+                if rcv_merge_num:
+                    got_any = True
+                    read_cnt = min(rcv_merge_num, 1000)
+                    rcv_merger_msgs, rcv_merge_num = zcanlib.ReceiveData(device_handle, read_cnt, 50)
+                    if rcv_merger_msgs and rcv_merge_num:
+                        for msg in rcv_merger_msgs[:rcv_merge_num]:
+                            if msg.dataType == ZCAN_DT_ZCAN_CAN_CANFD_DATA:
+                                flag = msg.zcanfddata.flag
+                                frame = msg.zcanfddata.frame
+                                ftype = "CANFD" if flag.frameType else "CAN"
+                                brs = "加速" if (frame.flags & 0x1) else ""
+                                can_type = ftype + brs
+                                direction = "TX" if msg.zcanfddata.flag.txEchoed else "RX"
+                                frame_type = "扩展帧" if frame.can_id & (1 << 31) else "标准帧"
+                                frame_format = "远程帧" if frame.can_id & (1 << 30) else "数据帧"
+                                can_id = frame.can_id & 0x1FFFFFFF
+                                data = " ".join([f"{num:02X}" for num in frame.data[:frame.len]])
 
-                            log_and_queue_frame(msg.zcanfddata.timestamp, f"CAN{msg.chnl}", can_type.strip(), direction, hex(can_id), frame_type, frame_format, frame.len, data)
+                                log_and_queue_frame(msg.zcanfddata.timestamp, f"CAN{msg.chnl}", can_type, direction, hex(can_id), frame_type, frame_format, frame.len, data)
+
+            if not got_any:
+                time.sleep(0.002)
         except Exception as e:
             with print_lock:
                 print(f"[CAN接收通道异常] 通道句柄 {chn_handle}: {e}", flush=True)
@@ -424,6 +458,13 @@ def USBCANFD_Start(zcanlib, device_handle, chn):
         print("startCAN failed!" % chn)
         return None
 
+    # 启动后立即清空可能残留的上一轮 (如 Axis1) 硬件 FIFO 缓冲帧，防止 Axis2 测试阻塞或串帧
+    try:
+        if hasattr(zcanlib, "ClearBuffer"):
+            zcanlib.ClearBuffer(chn_handle)
+    except Exception:
+        pass
+
     return chn_handle
 
 
@@ -533,28 +574,33 @@ if __name__ == "__main__":
         print("\n检测到外部中断信号。", flush=True)
 
     finally:
-        print("正在执行清理和关闭流程，正在将队列残余数据落盘...", flush=True)
+        print("正在执行清理和关闭流程，正在将残余实时数据完全落盘...", flush=True)
         thread_flag = False
 
-        # 关闭接收线程 (加入超时防止阻塞拖延退出)
+        # 关闭接收线程 (先停收帧，确保队列不再增长)
         if 'threads' in locals():
             for t in threads:
                 if t.is_alive():
-                    t.join(timeout=0.5)
+                    t.join(timeout=1.5)
 
-        # 等待 CSV 后台异步写入线程将队列残留数据全部处理完
+        # 等待 CSV 实时写入线程将队列极少量尾帧全部写盘并 flush
         if 'csv_thread' in locals() and csv_thread.is_alive():
-            csv_thread.join(timeout=3.0)
+            csv_thread.join(timeout=15.0)
 
-        # 关闭通道
+        # 清空硬件缓存并复位关闭通道，确保下一轮 (Axis2) 打开无残留阻塞
         if 'chn_handles' in locals():
             for i in range(len(chn_handles)):
+                try:
+                    if hasattr(zcanlib, "ClearBuffer"):
+                        zcanlib.ClearBuffer(chn_handles[i])
+                except Exception:
+                    pass
                 ret = zcanlib.ResetCAN(chn_handles[i])
                 if ret == 1:
-                    print(f"关闭通道{i}成功")
+                    print(f"关闭通道{i}成功", flush=True)
 
         # 关闭设备
         if 'handle' in locals() and handle != INVALID_DEVICE_HANDLE:
             ret = zcanlib.CloseDevice(handle)
             if ret == 1:
-                print("关闭设备成功")
+                print("关闭设备成功", flush=True)

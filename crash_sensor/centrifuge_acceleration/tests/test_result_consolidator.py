@@ -160,14 +160,14 @@ class TestResultConsolidatorAndMerger:
 
         # 检验 Rework 状态变为 Resolved
         df_rw_after = pd.read_csv(rework_file, dtype=str)
-        matched = df_rw_after.loc[df_rw_after["芯片编号_HEX"] == "00030020002", "复测状态"]
+        matched = df_rw_after.loc[df_rw_after["芯片编号_HEX"].str.strip() == "00030020002", "复测状态"]
         assert len(matched) > 0
-        assert matched.iloc[0] == "Resolved"
+        assert matched.iloc[0].strip() == "Resolved"
 
         # 检验 Normal 文件追加了 00030020002，总数变成 2
         df_nm_after = pd.read_csv(normal_file, dtype=str)
         assert len(df_nm_after) == 2
-        assert "00030020002" in df_nm_after["芯片编号_HEX"].values
+        assert "00030020002" in df_nm_after["芯片编号_HEX"].str.strip().values
 
     def test_fixture_polarity_inversion_gate(self):
         """测试工装极性门禁：防止首测时因工装接反导致两个轴向均为负或均为正，误用 max/min 掩盖错误"""
@@ -272,11 +272,11 @@ class TestResultConsolidatorAndMerger:
         assert os.path.exists(files["id_check"])
         assert os.path.exists(files["proc1"])
 
-        # 检查 IdCheck 格式
+        # 检查 IdCheck 格式 (含全表居左文本保护与完整32位Hex_UID防科学计数法保护)
         df_id = pd.read_csv(files["id_check"], dtype=str)
         assert "芯片器件码" in df_id.columns
-        assert "CF6290283027" in df_id["芯片器件码"].values
-        assert "111122223333" in df_id["芯片器件码"].values
+        assert "CF6290283027" in df_id["芯片器件码"].str.strip().values
+        assert "111122223333" in df_id["芯片器件码"].str.strip().values
 
         # 检查 ProcessedData1 表头与数据 (10进制加速度)
         df_proc = pd.read_csv(files["proc1"])
@@ -324,6 +324,26 @@ class TestResultConsolidatorAndMerger:
         assert loaded["total_fail"] == 2
         assert loaded["yield_rate"] == 95.0
         assert loaded["batches"] == 2
+
+        # 修改16-第4项: 同批次 LOT1 重复点击合流标定必须覆盖而非重复累加 (杜绝首批出现 Pass36/Fail21)
+        res_repeat = consolidator.record_batch_yield(daily_dir, lot_id="LOT1", batch_pass=19, batch_fail=1, date_str="2026-09-11")
+        assert res_repeat["total_pass"] == 39  # LOT2(20) + 最新LOT1(19)
+        assert res_repeat["total_fail"] == 1   # LOT2(0) + 最新LOT1(1)
+        assert res_repeat["batches"] == 2
+
+        # 兼容历史已被污染的重复 LOT CSV (如 3 条重复 LOT1 行)，load_daily_yield 自动按 LOT 去重仅保留最新一次
+        legacy_dir = os.path.join(str(tmp_path), "2026", "11", "24")
+        os.makedirs(legacy_dir, exist_ok=True)
+        legacy_csv = os.path.join(legacy_dir, "Daily_Yield_Stats_20261124.csv")
+        pd.DataFrame([
+            {"记录时间": "2026-11-24 10:00:00", "批次LOT": "LOT1", "本批Pass": 12, "本批Fail": 7, "累计Pass": 12, "累计Fail": 7, "当日综合良率": "63.2%"},
+            {"记录时间": "2026-11-24 10:05:00", "批次LOT": "LOT1", "本批Pass": 12, "本批Fail": 7, "累计Pass": 24, "累计Fail": 14, "当日综合良率": "63.2%"},
+            {"记录时间": "2026-11-24 10:10:00", "批次LOT": "LOT1", "本批Pass": 12, "本批Fail": 7, "累计Pass": 36, "累计Fail": 21, "当日综合良率": "63.2%"},
+        ]).to_csv(legacy_csv, index=False, encoding="utf-8-sig")
+        deduped = consolidator.load_daily_yield(legacy_dir, date_str="2026-11-24")
+        assert deduped["total_pass"] == 12
+        assert deduped["total_fail"] == 7
+        assert deduped["batches"] == 1
 
     def test_keep_only_latest_file_per_lot(self, tmp_path):
         """需求 13 验证：Normal_List 与标定等文件每次生成只保留最新一个文件，自动清理同批次历史旧文件"""
@@ -483,7 +503,13 @@ class TestResultConsolidatorAndMerger:
         consolidator = ResultConsolidator(base_output_dir=str(tmp_path))
         lot_dir = os.path.join(str(tmp_path), "LOT_ID")
         parsed_slots = {
-            0: {"is_valid": True, "device_code_11": "000035810005", "芯片器件码": "000035810005", "uid_32": "UID005"},
+            0: {
+                "is_valid": True,
+                "device_code_11": "000035840054",
+                "芯片器件码": "000035840054",
+                "uid_32": "42000037358400540000000000000000",
+                "生产日期_真实日期": "2026-11-26",
+            },
             1: {"is_valid": False, "status_msg": "空载通道 (无器件)"},
             2: {"is_valid": False, "status_msg": "CRC校验失败"},
         }
@@ -495,11 +521,16 @@ class TestResultConsolidatorAndMerger:
             centrifuge_id="Centrifuge1",
         )
         assert os.path.exists(id_csv)
+        raw_id_text = open(id_csv, "r", encoding="utf-8-sig").read()
+        # 修改16 261201-第1项: 完整32位全数字Hex_UID(非0开头)与数值/日期均须带 \t 防科学计数法与居左显示
+        assert "\t42000037358400540000000000000000" in raw_id_text
+        assert "\t000035840054" in raw_id_text
+        assert "\t2026-11-26" in raw_id_text
         df = pd.read_csv(id_csv, dtype=str)
         assert len(df) == 24
-        assert df.loc[df["工位"] == "0", "状态"].iloc[0] == "Valid"
-        assert df.loc[df["工位"] == "1", "状态"].iloc[0] == "Empty"
-        assert "Error" in df.loc[df["工位"] == "2", "状态"].iloc[0]
+        assert df.loc[df["工位"].str.strip() == "0", "状态"].iloc[0].strip() == "Valid"
+        assert df.loc[df["工位"].str.strip() == "1", "状态"].iloc[0].strip() == "Empty"
+        assert "Error" in df.loc[df["工位"].str.strip() == "2", "状态"].iloc[0]
         # 确认未生成 ProcessedData1 文件
         assert not any("ProcessedData1" in fn for fn in os.listdir(lot_dir))
 
@@ -604,6 +635,169 @@ class TestResultConsolidatorAndMerger:
         assert len(reg_art["chip_files"]) == 1
         assert os.path.basename(reg_art["chip_files"][0]) == "000035810005-calibration-data.txt"
         assert os.path.exists(reg_art["chip_files"][0])
+
+    def test_lot_cache_persistence_and_recovery(self, tmp_path):
+        """验证 LOT 批次号缓存持久化与断点恢复判定：重启不重置回 1，跨日自动归 1"""
+        consolidator = ResultConsolidator(base_output_dir=str(tmp_path))
+
+        # 1. 全新日期默认从 1 开始
+        assert consolidator.load_cached_lot(date_str="2026-12-01") == 1
+
+        # 2. 缓存 LOT=3 后重新加载仍为 3 (模拟重启程序)
+        consolidator.save_cached_lot(3, date_str="2026-12-01")
+        assert consolidator.load_cached_lot(date_str="2026-12-01") == 3
+
+        # 3. 即使缓存文件被删除，若当日 Daily_Yield_Stats 已合流完成 LOT4，自动推进到 5
+        dirs4 = consolidator.organize_directories(date_str="2026-12-01", lot_id="LOT4", centrifuge_id="Centrifuge1")
+        consolidator.record_batch_yield(dirs4["daily_dir"], lot_id="LOT4", batch_pass=20, batch_fail=2, date_str="2026-12-01")
+        os.remove(consolidator.get_lot_cache_path())
+        assert consolidator.load_cached_lot(date_str="2026-12-01") == 5
+
+        # 4. 若当日存在尚未合流的非空 LOT6 目录，断点续测保持在 6
+        dirs6 = consolidator.organize_directories(date_str="2026-12-01", lot_id="LOT6", centrifuge_id="Centrifuge1")
+        with open(os.path.join(dirs6["normal_lot_dir"], "raw.csv"), "w", encoding="utf-8") as f:
+            f.write("a,b\n1,2\n")
+        assert consolidator.load_cached_lot(date_str="2026-12-01") == 6
+
+        # 5. 新的一天独立计数，自动从 1 开始
+        assert consolidator.load_cached_lot(date_str="2026-12-02") == 1
+
+    def test_single_axis_export_step_only_pass(self, tmp_path):
+        """验证单轴数据解析导出 ProcessedData2 采用独立“有台阶即可 Pass”判定，不与严格双台阶/合流标定混淆"""
+        import numpy as np
+        from processor.centrifuge_processor import CentrifugeProcessor
+
+        consolidator = ResultConsolidator(base_output_dir=str(tmp_path))
+        # 严格 2 台阶处理器 (80/160g)
+        cent_proc = CentrifugeProcessor(steady_points_max=0, expected_step_counts=(2,))
+
+        # Slot 0: 仅 1 个明显台阶 (在严格 2 台阶下 is_fault=True，但单轴数据解析“有台阶即可”必须判 Passed)
+        sig_1step = np.concatenate([
+            np.zeros(200),
+            np.linspace(0.0, 100.0, 50),
+            np.full(400, 100.0),
+            np.linspace(100.0, 0.0, 100),
+            np.zeros(200),
+        ]).tolist()
+        # Slot 1: 纯 0g 无任何台阶 -> 单轴数据解析必须判 Fail (未检测到有效加速度台阶)
+        sig_0step = np.zeros(950).tolist()
+
+        parsed_slots = {
+            0: {"is_valid": True, "device_code_11": "000035810005", "芯片器件码": "000035810005", "uid_32": "UID1"},
+            1: {"is_valid": True, "device_code_11": "000035810006", "芯片器件码": "000035810006", "uid_32": "UID2"},
+        }
+        artifacts = consolidator.export_axis_process_artifacts(
+            lot_dir=str(tmp_path / "LOT_STEP"),
+            timestamp="20261201_120000",
+            axis="Axis1",
+            parsed_slots=parsed_slots,
+            series_map={0: sig_1step, 1: sig_0step},
+            cent_processor=cent_proc,
+            centrifuge_id="Centrifuge1",
+            generate_plots=False,
+            step_only_pass=True,
+        )
+        df = pd.read_csv(artifacts["proc2"], dtype=str)
+        st_slot0 = df.loc[df["工位"].str.strip() == "0", "状态"].iloc[0].strip()
+        st_slot1 = df.loc[df["工位"].str.strip() == "1", "状态"].iloc[0].strip()
+        assert st_slot0 == "Passed", f"有台阶通道单轴解析应为 Passed，实际 {st_slot0}"
+        assert st_slot1 == "Fail", f"无台阶通道单轴解析应为 Fail，实际 {st_slot1}"
+
+    def test_c1_peak_80_130_gate_and_two_pass_pairing_with_axis2_position(self, tmp_path):
+        """验证: (1) C1 峰值平台均值_LSB [80, 130] 范围门禁(仅C1生效); (2) 双轴都有000035840065绝不因槽位抢占误报缺失; (3) 合流摆放按Axis2位置"""
+        import numpy as np
+        from processor.centrifuge_processor import CentrifugeProcessor
+
+        consolidator = ResultConsolidator(base_output_dir=str(tmp_path))
+        cent_proc = CentrifugeProcessor(steady_points_max=0, expected_step_counts=(2,))
+
+        def make_2step(peak: float):
+            return np.round(np.concatenate([
+                np.zeros(400),
+                np.linspace(0.0, peak * 0.5, 400),
+                np.full(1000, peak * 0.5),
+                np.linspace(peak * 0.5, peak, 400),
+                np.full(1000, peak),
+                np.linspace(peak, 0.0, 2000),
+                np.zeros(400),
+            ])).tolist()
+
+        parsed_slots = {
+            0: {"is_valid": True, "device_code_11": "000035840065", "芯片器件码": "000035840065", "uid_32": "UID65"},
+            1: {"is_valid": True, "device_code_11": "000035840066", "芯片器件码": "000035840066", "uid_32": "UID66"},
+            2: {"is_valid": True, "device_code_11": "000035840067", "芯片器件码": "000035840067", "uid_32": "UID67"},
+        }
+        series_map = {
+            0: make_2step(-101.0),  # |-101| 在 [80, 130] -> C1 Pass
+            1: make_2step(-72.0),   # |-72| < 80 -> C1 Fail
+            2: make_2step(-145.0),  # |-145| > 130 -> C1 Fail, 但 C2 (无此门禁) Pass
+        }
+        art_c1 = consolidator.export_axis_process_artifacts(
+            lot_dir=str(tmp_path / "C1_GATE"),
+            timestamp="20261201_150000",
+            axis="Axis1",
+            parsed_slots=parsed_slots,
+            series_map=series_map,
+            cent_processor=cent_proc,
+            centrifuge_id="Centrifuge1",
+            generate_plots=False,
+            step_only_pass=False,
+            peak_abs_range=(80.0, 130.0),
+        )
+        df_c1 = pd.read_csv(art_c1["proc2"], dtype=str)
+        assert df_c1.loc[df_c1["工位"].str.strip() == "0", "状态"].iloc[0].strip() == "Passed"
+        assert df_c1.loc[df_c1["工位"].str.strip() == "1", "状态"].iloc[0].strip() == "Fail"
+        assert "峰值平台均值超限" in df_c1.loc[df_c1["工位"].str.strip() == "1", "异常原因"].iloc[0]
+        assert df_c1.loc[df_c1["工位"].str.strip() == "2", "状态"].iloc[0].strip() == "Fail"
+
+        # 验证 C2 不受 [80, 130] 门禁限制
+        art_c2 = consolidator.export_axis_process_artifacts(
+            lot_dir=str(tmp_path / "C2_NO_GATE"),
+            timestamp="20261201_150000",
+            axis="Axis1",
+            parsed_slots={2: parsed_slots[2]},
+            series_map={2: series_map[2]},
+            cent_processor=cent_proc,
+            centrifuge_id="Centrifuge2",
+            generate_plots=False,
+            step_only_pass=True,
+            peak_abs_range=None,
+        )
+        df_c2 = pd.read_csv(art_c2["proc2"], dtype=str)
+        assert df_c2.loc[df_c2["工位"].str.strip() == "2", "状态"].iloc[0].strip() == "Passed"
+
+        # 验证两阶段配对防槽位抢占 + 右图按 Axis2 位置摆放:
+        # Axis1: Slot 0 有另一个缺轴器件 000035840099，Slot 10 (B2-S5) 有 000035840065
+        # Axis2: Slot 0 (B1-S1) 有 000035840065 (翻转移动到了 Slot 0!)
+        p2_a1 = tmp_path / "p2_a1.csv"
+        p2_a2 = tmp_path / "p2_a2.csv"
+        pd.DataFrame([
+            {"工位": 0, "供电板编号": 1, "通道编号": 1, "工装类别": "N", "芯片编号_HEX": "000035840099", "峰值平台均值_LSB": -100.0, "状态": "Passed"},
+            {"工位": 10, "供电板编号": 2, "通道编号": 5, "工装类别": "N", "芯片编号_HEX": "000035840065", "峰值平台均值_LSB": -101.0, "状态": "Passed"},
+        ]).to_csv(p2_a1, index=False, encoding="utf-8-sig")
+        pd.DataFrame([
+            {"工位": 0, "供电板编号": 1, "通道编号": 1, "工装类别": "N", "芯片编号_HEX": "000035840065", "峰值平台均值_LSB": 101.0, "状态": "Passed"},
+        ]).to_csv(p2_a2, index=False, encoding="utf-8-sig")
+
+        paired, _ = consolidator.pair_processed_data2_files(str(p2_a1), str(p2_a2), lot_id="LOT6")
+        rec_65 = next(r for r in paired if r["device_code_11"] == "000035840065")
+        # 必须双轴齐全 (绝不误报缺失)，且位置按 Axis2 (B1-S1 / Slot 0) 摆放!
+        assert rec_65["Axis1_Mean"] == -101.0
+        assert rec_65["Axis2_Mean"] == 101.0
+        assert rec_65["board_id"] == 1 and rec_65["sensor_id"] == 1 and rec_65["slot_index"] == 0
+
+        # 验证严禁同槽位兜底: 两轴同槽位均无有效器件ID (CH_B3S1) 绝不合并，直接判 Fail!
+        p2_noid1 = tmp_path / "p2_noid1.csv"
+        p2_noid2 = tmp_path / "p2_noid2.csv"
+        pd.DataFrame([
+            {"工位": 12, "供电板编号": 3, "通道编号": 1, "工装类别": "P", "芯片编号_HEX": "CH_B3S1", "峰值平台均值_LSB": 100.0, "状态": "Passed"},
+        ]).to_csv(p2_noid1, index=False, encoding="utf-8-sig")
+        pd.DataFrame([
+            {"工位": 12, "供电板编号": 3, "通道编号": 1, "工装类别": "P", "芯片编号_HEX": "CH_B3S1", "峰值平台均值_LSB": -100.0, "状态": "Passed"},
+        ]).to_csv(p2_noid2, index=False, encoding="utf-8-sig")
+        paired_noid, _ = consolidator.pair_processed_data2_files(str(p2_noid1), str(p2_noid2), lot_id="LOT6")
+        assert len(paired_noid) == 2
+        assert all(r["is_valid"] is False for r in paired_noid)
 
 
 

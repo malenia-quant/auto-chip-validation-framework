@@ -18,9 +18,9 @@ import tkinter as tk
 from gui import CentrifugeGUI
 
 
-def test_gui_initialization_and_tabs():
+def test_gui_initialization_and_tabs(tmp_path):
     root = tk.Tk()
-    app = CentrifugeGUI(root)
+    app = CentrifugeGUI(root, data_root=str(tmp_path))
 
     # 1. 验证 5 个独立 Tab 分页与新命名 (需求 1)
     tab_count = app.notebook.index('end')
@@ -97,8 +97,8 @@ def test_gui_initialization_and_tabs():
         assert not hasattr(app, "lbl_status")
         assert hasattr(app, "console")
 
-        # (2) 窗口尺寸保持为 1200x1100 (修复问题10)
-        assert app.root.minsize() == (1200, 1100)
+        # (2) 窗口最小尺寸适配 1080p 及高分屏，保证底部打开文件夹/批量修改TXT按钮可见 (修改16-第7项)
+        assert app.root.minsize() == (1100, 720)
 
         # (3) 验证需求 1: 第二次离心机步进模式默认值为“自定义序列”
         assert app.c2_step_mode_display_var.get() == "自定义序列"
@@ -169,8 +169,8 @@ def test_gui_initialization_and_tabs():
         assert "批量修改寄存器TXT" in app.btn_batch_patch_reg.cget("text")
         from gui import RegisterPatchDialog
         dlg = RegisterPatchDialog(app)
-        # 修复问题15 & 修改16: 高度+1/6(700)、宽度翻倍(1520)、默认附加 3D F1 / 3A 24 / 39 0E / 37 00 / 36 00
-        assert dlg.minsize() == (1200, 630)
+        # 修改16-第8项: 批量修改寄存器TXT弹窗高度增大 (minsize=1200x720) 且默认附加 3D F1 / 3A 24 / 39 0E / 37 00 / 36 00
+        assert dlg.minsize() == (1200, 720)
         for token in ("3D F1", "3A 24", "39 0E", "37 00", "36 00"):
             assert token in dlg.txt_rules.get("1.0", tk.END)
             assert token in dlg.txt_extra_rules.get("1.0", tk.END)
@@ -186,10 +186,10 @@ def test_gui_initialization_and_tabs():
         assert g_upd.get("3d") == "F1"
         dlg.destroy()
 
-        # 验证 C2 专用的 160g 单台阶处理器不干扰 C1 的 4 台阶配置
+        # 验证 C2 专用的 160g 单台阶处理器不干扰 C1 的 2 台阶 (80/160g) 配置
         c2_proc = app._build_c2_processor()
         assert c2_proc.expected_step_counts == (1,)
-        assert app.cent_processor.expected_step_counts == (4,)
+        assert app.cent_processor.expected_step_counts == (2,)
 
         # 修改16-第2项: 验证 _on_id_check_done 在 ID 有器件时置为绿灯 Pass (正常)，空载置为黄灯，不做台阶检查
         mock_slots = {
@@ -214,22 +214,100 @@ def test_gui_initialization_and_tabs():
         assert "正常" in lbl_a1.cget("text")
         assert lbl_a1.cget("bg") == "#2E7D32"
 
-        # (5) 修复问题13 & 14: ProcessedData2 双轴合流输入框与严格合理台阶数门禁(取消 2/4 兼容)
+        # (5) 修改16 261127-第3项: 第一次修调烧录取消四台阶，仅保留 2 (80/160g)
         assert hasattr(app, "c1_proc2_axis1_path_var")
         assert hasattr(app, "c1_proc2_axis2_path_var")
         assert hasattr(app, "c1_expected_steps_combo")
         assert hasattr(app, "cfg_expected_steps_var")
         combo_vals = tuple(app.c1_expected_steps_combo.cget("values"))
-        assert combo_vals == ("4 (40/80/120/160g)", "2 (80/160g)")
-        assert app.cent_processor.expected_step_counts == (4,)
+        assert combo_vals == ("2 (80/160g)",)
+        assert app.cent_processor.expected_step_counts == (2,)
 
         app.cfg_expected_steps_var.set("2 (80/160g)")
         app._on_expected_steps_changed()
         assert app.cent_processor.expected_step_counts == (2,)
 
-        app.cfg_expected_steps_var.set("4 (40/80/120/160g)")
-        app._on_expected_steps_changed()
-        assert app.cent_processor.expected_step_counts == (4,)
+        # 修改16-第5项: 验证实时采集启动时立即绑定实时 CSV 路径 (无需先停止采集即可直接 ID Check)
+        import threading
+        app.can_connected_var.set(True)
+        gate = threading.Event()
+
+        def _fake_capture(**kwargs):
+            gate.wait(timeout=2.0)
+            return os.path.abspath(os.path.join(kwargs["target_dir"], kwargs["target_filename"]))
+
+        with patch.object(app.can_collector, "capture", side_effect=_fake_capture) as mock_cap:
+            app._start_live_capture("c1_axis1")
+            bound_csv = app.c1_axis1_path_var.get()
+            assert bound_csv.endswith(".csv")
+            assert app.c1_mode_a["axis1_file"] == bound_csv
+            assert app.active_capture_csv_path == bound_csv
+            assert app.is_capturing_var.get() is True
+            gate.set()
+        # 还原采集状态并验证 Centrifuge2 同步支持实时采集即刻绑定 CSV (无需中途停止即可 ID Check)
+        app.is_capturing_var.set(False)
+        app.active_capture_key = None
+        app.active_capture_csv_path = ""
+        gate2 = threading.Event()
+        with patch.object(app.can_collector, "capture", side_effect=lambda **kw: (gate2.wait(timeout=2.0), os.path.abspath(os.path.join(kw["target_dir"], kw["target_filename"])))[1]):
+            app._start_live_capture("c2_axis1")
+            bound_c2_csv = app.c2_axis1_path_var.get()
+            assert bound_c2_csv.endswith(".csv")
+            assert app.c2_mode_a["axis1_file"] == bound_c2_csv
+            assert app.active_capture_csv_path == bound_c2_csv
+            assert app.is_capturing_var.get() is True
+            gate2.set()
+        app.is_capturing_var.set(False)
+        app.active_capture_key = None
+        app.active_capture_csv_path = ""
+
+        # 验证三类按钮独立 Pass 判定互不混淆:
+        # (a) 单轴数据解析按钮: 有台阶即可 Pass，无台阶才 Fail，且不改写顶部双轴合流良率
+        app._c1_on_axis1_done(
+            axis_matrix_slots={
+                0: {"state": "pass", "dev_code": "000035810005", "val": 99.2, "num_steps": 1},
+            },
+            pass_cnt=1,
+            fail_cnt=0,
+            empty_cnt=21,
+        )
+        assert app.step_c1_run1_ind.current_state == "success"
+        lbl_a1_parse = app.c1_channel_matrix.status_labels[(1, 1)]
+        assert "99.2" in lbl_a1_parse.cget("text")
+        assert lbl_a1_parse.cget("bg") == "#2E7D32"
+        assert app.stat_today_pass_var.get() == "当日PASS: 0"
+
+        # (b) 若单轴解析存在无台阶 Fail 通道，指示灯应报 error 且该通道红灯显示“无台阶”
+        app._c1_on_axis2_done(
+            axis_matrix_slots={
+                0: {"state": "fail", "dev_code": "000035810005", "val": "无台阶", "num_steps": 0},
+            },
+            pass_cnt=0,
+            fail_cnt=1,
+            empty_cnt=21,
+        )
+        assert app.step_c1_run2_ind.current_state == "error"
+        lbl_a2_parse = app.c1_channel_matrix.status_labels[(1, 1)]
+        assert "无台阶" in lbl_a2_parse.cget("text")
+        assert lbl_a2_parse.cget("bg") == "#C62828"
+
+        # (c) 双轴合流右图严格按 Axis2 位置图摆放，严禁仅 Axis1 存在的器件(如 840091)覆盖 Axis2 同工位器件(840065)
+        app._c1_on_consolidation_done(
+            normal=[{"供电板编号": 2, "通道编号": 4, "芯片编号_HEX": "000035840065", "Span": 202.0}],
+            rework=[{"供电板编号": 2, "通道编号": 4, "芯片编号_HEX": "000035840091", "缺失轴向": "Axis2"}],
+            abnormal=[],
+            axis2_chips_pos={"000035840065": (2, 4)},
+        )
+        lbl_b2s4 = app.c1_channel_matrix.status_labels[(2, 4)]
+        assert "840065" in lbl_b2s4.cget("text")
+        assert "840091" not in lbl_b2s4.cget("text")
+        assert lbl_b2s4.cget("bg") == "#2E7D32"
 
     root.destroy()
+
+    # 验证 LOT 缓存持久化: 前面 LOT2 已完成双轴合流标定，重新打开程序后自动推进为 3 (绝不重置回 1)
+    root2 = tk.Tk()
+    app2 = CentrifugeGUI(root2, data_root=str(tmp_path))
+    assert app2.lot_var.get() == "3", f"重启后 LOT 应自动恢复并推进为 3，实际为 {app2.lot_var.get()}"
+    root2.destroy()
 

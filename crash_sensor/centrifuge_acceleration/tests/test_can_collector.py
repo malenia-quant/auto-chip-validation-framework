@@ -127,4 +127,45 @@ def test_collector_start_capture_process_env_defined(tmp_path):
         collector.cleanup()
 
 
+def test_stop_capture_no_false_exit_code_zero_error(tmp_path):
+    """
+    修改16 261201-第3项回归测试:
+    复现人工点击停止采集瞬间子进程以退出码 0 正常退出时的竞态场景，
+    验证 capture() 不会误报“ZLG 采集进程在结束前异常终止 (退出码: 0)”，并正常返回已落盘 CSV。
+    """
+    import threading
+    from unittest.mock import MagicMock, patch
+
+    collector = ZLGCanCollector()
+    mock_proc = MagicMock()
+    mock_proc.stdout.readline.return_value = b""
+    mock_proc.returncode = 0
+    # 模拟点击停止后子进程在 poll 检查前就已经返回 0
+    mock_proc.poll.return_value = 0
+
+    dummy_csv = tmp_path / "CrashSensor_Axis2_test.csv"
+    dummy_csv.write_text(
+        "Timestamp,Channel,CAN_Type,Direction,ID,Frame_Type,Frame_Format,DLC_Len,Data_Hex\n"
+        "100,CAN0,CANFD加速,RX,0x25a,标准帧,数据帧,48,01 40 01 F0\n",
+        encoding="utf-8",
+    )
+
+    def trigger_stop_immediately():
+        time.sleep(0.03)
+        collector.stop_capture()
+
+    with patch("subprocess.Popen", return_value=mock_proc), \
+         patch.object(collector, "cleanup"):
+        t = threading.Thread(target=trigger_stop_immediately, daemon=True)
+        t.start()
+        saved = collector.capture(
+            duration_sec=0,
+            target_dir=str(tmp_path),
+            target_filename="CrashSensor_Axis2_test.csv",
+        )
+        t.join(timeout=1.0)
+        assert saved == str(dummy_csv)
+
+
+
 

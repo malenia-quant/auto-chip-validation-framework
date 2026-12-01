@@ -7,7 +7,9 @@ CrashSensor 结果整合引擎、数据缝合器 (Data Merger) 与三清单良�
 """
 
 import os
+import re
 import csv
+import json
 import datetime
 from typing import Dict, List, Optional, Tuple, Any
 import pandas as pd
@@ -721,23 +723,53 @@ class ResultConsolidator:
         if os.path.exists(rework_csv_path):
             df_rework = pd.read_csv(rework_csv_path, dtype=str)
             if "芯片编号_HEX" in df_rework.columns and "复测状态" in df_rework.columns:
-                # 统一为字符串比对
                 resolved_strs = [str(x).strip() for x in resolved_device_codes]
                 mask = df_rework["芯片编号_HEX"].astype(str).str.strip().isin(resolved_strs)
                 df_rework.loc[mask, "复测状态"] = "Resolved"
-                df_rework.to_csv(rework_csv_path, index=False, encoding="utf-8-sig")
+                self._write_csv(rework_csv_path, df_rework.fillna("").to_dict(orient="records"))
 
         if resolved_details:
             df_new_normal = pd.DataFrame(resolved_details)
             if os.path.exists(normal_csv_path):
                 df_orig = pd.read_csv(normal_csv_path, dtype=str)
                 combined = pd.concat([df_orig, df_new_normal], ignore_index=True)
-                # 去重保留最新
                 if "芯片编号_HEX" in combined.columns:
-                    combined.drop_duplicates(subset=["芯片编号_HEX"], keep="last", inplace=True)
-                combined.to_csv(normal_csv_path, index=False, encoding="utf-8-sig")
+                    combined["_dedup_key"] = combined["芯片编号_HEX"].astype(str).str.strip()
+                    combined.drop_duplicates(subset=["_dedup_key"], keep="last", inplace=True)
+                    combined.drop(columns=["_dedup_key"], inplace=True)
+                self._write_csv(normal_csv_path, combined.fillna("").to_dict(orient="records"))
             else:
-                df_new_normal.to_csv(normal_csv_path, index=False, encoding="utf-8-sig")
+                self._write_csv(normal_csv_path, df_new_normal.fillna("").to_dict(orient="records"))
+
+    @staticmethod
+    def _format_excel_left_text(val: Any) -> Any:
+        """
+        修改16 261201-第1项:
+        在导出 CSV 时对所有可能被 Excel/WPS 自动识别为数值、科学计数法 (如 420000373584... -> 4.2E+31, 1234E56)
+        或日期的单元格统一添加前导制表符 '\\t'：
+        1. 彻底杜绝 32 位全数字/含 E 的 Hex_UID 被转为科学计数法截断精度、或前导 0 被吞；
+        2. 强制 Excel/WPS 将全表所有数据按文本格式统一居左侧显示；
+        3. Python pd.read_csv / .strip() / int() / float() 均可 100% 无损解析。
+        """
+        if val is None:
+            return ""
+        s_raw = str(val)
+        s_val = s_raw.strip()
+        if not s_val or s_val == "-":
+            return s_val
+        # 避免重复叠加 \t
+        if s_raw.startswith("\t"):
+            return f"\t{s_val}"
+        # 判断是否会被 Excel/WPS 识别为数字、百分比、科学计数法或日期 (这些类型默认右对齐或发生精度截断)
+        import re as _re
+        is_excel_numeric_or_date = bool(
+            _re.fullmatch(r"[+-]?\d+(\.\d+)?%?", s_val)
+            or _re.fullmatch(r"[+-]?\d+(\.\d+)?[Ee][+-]?\d+", s_val)
+            or _re.fullmatch(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}(\s+\d{1,2}:\d{2}(:\d{2})?)?", s_val)
+        )
+        if is_excel_numeric_or_date:
+            return f"\t{s_val}"
+        return s_val
 
     @staticmethod
     def _write_csv(path: str, data: List[Dict]):
@@ -747,18 +779,25 @@ class ResultConsolidator:
                 f.write("提示\n无记录\n")
             return
 
-        # 修复问题15 (第2/5项): 对 Excel 易吞掉前导 0 的纯数字器件码/编号列追加制表符 \t 文本防吞零保护，
-        # 既保证 Excel/WPS 打开完整显示高位 0 (如 000035810005)，又保证 Python .strip() 零损耗无损还原
-        excel_zero_protect_cols = {"芯片编号_HEX", "芯片器件码", "16位芯片器件码", "完整32位Hex_UID"}
+        # 修改16 261201-第1项:
+        # 1. 强制完整32位Hex_UID/芯片器件码/编号等永不转科学计数法(如 4.2E+31)、永不吞前导0；
+        # 2. 对全表所有数值/日期/UID 列统一加 '\t' 文本保护，确保 Excel/WPS 打开时全表数据居左侧显示。
+        excel_force_text_cols = {"芯片编号_HEX", "芯片器件码", "16位芯片器件码", "完整32位Hex_UID"}
         keys = list(data[0].keys())
         safe_rows = []
         for row in data:
-            new_row = dict(row)
-            for col in excel_zero_protect_cols:
-                if col in new_row and new_row[col] is not None:
-                    s_val = str(new_row[col]).strip()
-                    if len(s_val) >= 4 and s_val.isdigit() and s_val.startswith("0"):
-                        new_row[col] = f"\t{s_val}"
+            new_row = {}
+            for k in keys:
+                raw_v = row.get(k, "")
+                if k in excel_force_text_cols and raw_v is not None:
+                    s_val = str(raw_v).strip()
+                    if s_val and s_val != "-":
+                        # 对 UID/器件码列，只要是纯数字或含 E 科学计数法形态，强制加 \t 保护
+                        new_row[k] = ResultConsolidator._format_excel_left_text(s_val)
+                    else:
+                        new_row[k] = s_val
+                else:
+                    new_row[k] = ResultConsolidator._format_excel_left_text(raw_v)
             safe_rows.append(new_row)
 
         with open(path, "w", encoding="utf-8-sig", newline="") as f:
@@ -776,23 +815,42 @@ class ResultConsolidator:
         return os.path.join(daily_dir, f"Daily_Yield_Stats_{d_str}.csv")
 
     def load_daily_yield(self, daily_dir: str, date_str: Optional[str] = None) -> Dict[str, Any]:
-        """从当日断点 CSV 加载历史累计 Pass/Fail 数据，实现断点记录与断点恢复"""
+        """从当日断点 CSV 加载历史累计 Pass/Fail 数据，按批次LOT去重汇总(保留各LOT最新一次合流标定结果)"""
         csv_file = self.get_daily_yield_file(daily_dir, date_str)
         if not os.path.exists(csv_file):
-            return {"total_pass": 0, "total_fail": 0, "batches": 0, "file_path": csv_file}
+            return {"total_pass": 0, "total_fail": 0, "yield_rate": 0.0, "batches": 0, "file_path": csv_file}
         try:
             df = pd.read_csv(csv_file)
             if not df.empty:
-                last_row = df.iloc[-1]
-                p = int(last_row.get("累计Pass", 0))
-                fl = int(last_row.get("累计Fail", 0))
+                if "本批Pass" in df.columns and "本批Fail" in df.columns:
+                    df_work = df.copy()
+                    if "批次LOT" in df_work.columns:
+                        lot_series = df_work["批次LOT"].fillna("").astype(str).str.strip()
+                        # 空 LOT 保持各自独立行，有名 LOT 按最新一次合流标定结果去重覆盖
+                        lot_keys = [
+                            lk if lk else f"__ROW_{idx}"
+                            for idx, lk in enumerate(lot_series.tolist())
+                        ]
+                        df_work["_lot_key"] = lot_keys
+                        df_work = df_work.drop_duplicates(subset=["_lot_key"], keep="last")
+                    p_series = pd.to_numeric(df_work["本批Pass"], errors="coerce").fillna(0).astype(int)
+                    f_series = pd.to_numeric(df_work["本批Fail"], errors="coerce").fillna(0).astype(int)
+                    valid_mask = (p_series + f_series) > 0
+                    p = int(p_series[valid_mask].sum())
+                    fl = int(f_series[valid_mask].sum())
+                    batches = int(valid_mask.sum())
+                else:
+                    last_row = df.iloc[-1]
+                    p = int(last_row.get("累计Pass", 0))
+                    fl = int(last_row.get("累计Fail", 0))
+                    batches = len(df)
                 tot = p + fl
                 yr = (p / tot * 100.0) if tot > 0 else 0.0
                 return {
                     "total_pass": p,
                     "total_fail": fl,
                     "yield_rate": yr,
-                    "batches": len(df),
+                    "batches": batches,
                     "file_path": csv_file,
                 }
         except Exception:
@@ -807,41 +865,222 @@ class ResultConsolidator:
         batch_fail: int,
         date_str: Optional[str] = None
     ) -> Dict[str, Any]:
-        """记录单批次完成后的良率并追加更新当日断点 CSV (无需统计待复测数量)"""
-        current = self.load_daily_yield(daily_dir, date_str)
-        new_pass = current["total_pass"] + batch_pass
-        new_fail = current["total_fail"] + batch_fail
-        total = new_pass + new_fail
-        yield_rate = (new_pass / total * 100.0) if total > 0 else 0.0
-
+        """记录单批次双轴合流标定后的良率，按批次LOT幂等更新(同LOT重跑覆盖不重复累加)并重算累计Pass/Fail"""
         csv_file = self.get_daily_yield_file(daily_dir, date_str)
         now_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        lot_key = str(lot_id or "").strip() or "LOT1"
+        bp = max(0, int(batch_pass))
+        bf = max(0, int(batch_fail))
 
-        row = {
-            "记录时间": now_time,
-            "批次LOT": lot_id,
-            "本批Pass": batch_pass,
-            "本批Fail": batch_fail,
-            "累计Pass": new_pass,
-            "累计Fail": new_fail,
-            "当日综合良率": f"{yield_rate:.1f}%",
-        }
+        rows: List[Dict[str, Any]] = []
+        if os.path.exists(csv_file):
+            try:
+                df_old = pd.read_csv(csv_file)
+                if not df_old.empty and "本批Pass" in df_old.columns and "本批Fail" in df_old.columns:
+                    # 保留已有批次，按 LOT 去重且自动跳过当前同 LOT 旧记录(将用本次最新结果替换)
+                    seen_lots: Dict[str, int] = {}
+                    for _, r in df_old.iterrows():
+                        r_lot = str(r.get("批次LOT", "")).strip() if pd.notna(r.get("批次LOT", "")) else ""
+                        r_p = int(pd.to_numeric(r.get("本批Pass", 0), errors="coerce") or 0)
+                        r_f = int(pd.to_numeric(r.get("本批Fail", 0), errors="coerce") or 0)
+                        if (r_p + r_f) <= 0:
+                            continue
+                        if r_lot == lot_key:
+                            continue
+                        entry = {
+                            "记录时间": str(r.get("记录时间", now_time)),
+                            "批次LOT": r_lot,
+                            "本批Pass": r_p,
+                            "本批Fail": r_f,
+                        }
+                        if r_lot and r_lot in seen_lots:
+                            rows[seen_lots[r_lot]] = entry
+                        else:
+                            if r_lot:
+                                seen_lots[r_lot] = len(rows)
+                            rows.append(entry)
+            except Exception:
+                rows = []
+
+        if (bp + bf) > 0:
+            rows.append({
+                "记录时间": now_time,
+                "批次LOT": lot_key,
+                "本批Pass": bp,
+                "本批Fail": bf,
+            })
+
+        # 自顶向下严格重算累计 Pass / Fail 与良率
+        cum_p = 0
+        cum_f = 0
+        out_rows: List[Dict[str, Any]] = []
+        for entry in rows:
+            cum_p += int(entry["本批Pass"])
+            cum_f += int(entry["本批Fail"])
+            tot = cum_p + cum_f
+            yr = (cum_p / tot * 100.0) if tot > 0 else 0.0
+            out_rows.append({
+                "记录时间": entry["记录时间"],
+                "批次LOT": entry["批次LOT"],
+                "本批Pass": int(entry["本批Pass"]),
+                "本批Fail": int(entry["本批Fail"]),
+                "累计Pass": cum_p,
+                "累计Fail": cum_f,
+                "当日综合良率": f"{yr:.1f}%",
+            })
 
         os.makedirs(daily_dir, exist_ok=True)
-        file_exists = os.path.exists(csv_file)
-        df_new = pd.DataFrame([row])
-        if file_exists:
-            df_new.to_csv(csv_file, mode="a", header=False, index=False, encoding="utf-8-sig")
-        else:
-            df_new.to_csv(csv_file, mode="w", header=True, index=False, encoding="utf-8-sig")
+        cols = ["记录时间", "批次LOT", "本批Pass", "本批Fail", "累计Pass", "累计Fail", "当日综合良率"]
+        pd.DataFrame(out_rows, columns=cols).to_csv(csv_file, mode="w", header=True, index=False, encoding="utf-8-sig")
 
+        final_tot = cum_p + cum_f
+        final_yr = (cum_p / final_tot * 100.0) if final_tot > 0 else 0.0
         return {
-            "total_pass": new_pass,
-            "total_fail": new_fail,
-            "yield_rate": yield_rate,
-            "batches": current["batches"] + 1,
+            "total_pass": cum_p,
+            "total_fail": cum_f,
+            "yield_rate": final_yr,
+            "batches": len(out_rows),
             "file_path": csv_file,
         }
+
+    # =========================================================================
+    # LOT 批次号持久化缓存与断点自动恢复判定 (避免重启程序后重置回 LOT1)
+    # =========================================================================
+    def get_lot_cache_path(self) -> str:
+        return os.path.join(self.base_output_dir, ".lot_cache.json")
+
+    @staticmethod
+    def _extract_lot_number(val: Any) -> Optional[int]:
+        s = str(val or "").strip()
+        m = re.search(r"(\d+)", s)
+        if not m:
+            return None
+        try:
+            num = int(m.group(1))
+            return num if num >= 1 else None
+        except Exception:
+            return None
+
+    def load_cached_lot(self, date_str: Optional[str] = None) -> int:
+        """
+        综合当日 LOT 缓存文件 (.lot_cache.json)、当日双轴合流良率表 (Daily_Yield_Stats)
+        与当日已有非空 LOT 文件夹判定重启后的正确 LOT 号：
+        - 新的一天无记录 -> 返回 1
+        - 同日已有缓存值 -> 保留缓存值
+        - 同日已有已合流完成的 LOTk (Daily_Yield_Stats) -> 至少推进至 k + 1 (避免覆盖已完成批次)
+        - 同日已有进行中的非空 LOTm 文件夹 (尚未合流) -> 至少保留 m (便于断点续测)
+        """
+        if not date_str:
+            date_key = datetime.datetime.now().strftime("%Y-%m-%d")
+        else:
+            clean = str(date_str).strip().replace("/", "-").replace("_", "-")
+            if len(clean) == 8 and clean.isdigit():
+                date_key = f"{clean[:4]}-{clean[4:6]}-{clean[6:8]}"
+            else:
+                date_key = clean
+
+        cached_lot = 1
+        cache_path = self.get_lot_cache_path()
+        if os.path.exists(cache_path):
+            try:
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                dates_map = payload.get("dates", {}) if isinstance(payload, dict) else {}
+                if isinstance(dates_map, dict) and date_key in dates_map:
+                    num = self._extract_lot_number(dates_map.get(date_key))
+                    if num:
+                        cached_lot = num
+            except Exception:
+                pass
+
+        # 检查当日 Daily_Yield_Stats 中已合流完成的批次号 (已完成 LOTk -> 下次至少 k+1)
+        completed_next_lot = 1
+        disk_max_lot = 1
+        try:
+            parts = date_key.split("-")
+            if len(parts) == 3:
+                y, m, d = parts[0], parts[1].zfill(2), parts[2].zfill(2)
+                d_compact = f"{y}{m}{d}"
+                c1_daily = os.path.join(self.base_output_dir, "Centrifuge1", "Data_Consolidation", y, m, d)
+                yield_csv = os.path.join(c1_daily, f"Daily_Yield_Stats_{d_compact}.csv")
+                if os.path.exists(yield_csv):
+                    try:
+                        df_y = pd.read_csv(yield_csv)
+                        if not df_y.empty and "批次LOT" in df_y.columns:
+                            max_done = 0
+                            for raw_lot in df_y["批次LOT"].dropna().tolist():
+                                num = self._extract_lot_number(raw_lot)
+                                if num and num > max_done:
+                                    max_done = num
+                            if max_done >= 1:
+                                completed_next_lot = max_done + 1
+                    except Exception:
+                        pass
+
+                # 扫描当日非空 Normal_Lot/LOT* 目录 (仅统计包含实际文件的目录)
+                for cent in ("Centrifuge1", "Centrifuge2"):
+                    nl_root = os.path.join(self.base_output_dir, cent, "Data_Consolidation", y, m, d, "Normal_Lot")
+                    if os.path.isdir(nl_root):
+                        for entry in os.listdir(nl_root):
+                            if not entry.upper().startswith("LOT"):
+                                continue
+                            full_lot_dir = os.path.join(nl_root, entry)
+                            if not os.path.isdir(full_lot_dir):
+                                continue
+                            num = self._extract_lot_number(entry)
+                            if not num:
+                                continue
+                            has_any_file = False
+                            for _, _, fns in os.walk(full_lot_dir):
+                                if fns:
+                                    has_any_file = True
+                                    break
+                            if has_any_file and num > disk_max_lot:
+                                disk_max_lot = num
+        except Exception:
+            pass
+
+        return max(1, cached_lot, completed_next_lot, disk_max_lot)
+
+    def save_cached_lot(self, lot_val: Any, date_str: Optional[str] = None) -> int:
+        """持久化当前日期对应的 LOT 批次号至 .lot_cache.json"""
+        if not date_str:
+            date_key = datetime.datetime.now().strftime("%Y-%m-%d")
+        else:
+            clean = str(date_str).strip().replace("/", "-").replace("_", "-")
+            if len(clean) == 8 and clean.isdigit():
+                date_key = f"{clean[:4]}-{clean[4:6]}-{clean[6:8]}"
+            else:
+                date_key = clean
+
+        lot_num = self._extract_lot_number(lot_val) or 1
+        cache_path = self.get_lot_cache_path()
+        payload: Dict[str, Any] = {"dates": {}}
+        if os.path.exists(cache_path):
+            try:
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    old = json.load(f)
+                if isinstance(old, dict) and isinstance(old.get("dates"), dict):
+                    payload["dates"] = dict(old["dates"])
+            except Exception:
+                payload = {"dates": {}}
+
+        payload["dates"][date_key] = lot_num
+        # 最多保留最近 90 天缓存，避免文件无限增长
+        if len(payload["dates"]) > 90:
+            for old_k in sorted(payload["dates"].keys())[:-90]:
+                payload["dates"].pop(old_k, None)
+        payload["last_date"] = date_key
+        payload["last_lot"] = lot_num
+        payload["updated_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        try:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        return lot_num
 
     @staticmethod
     def pair_dual_axis_slots(
@@ -1018,11 +1257,16 @@ class ResultConsolidator:
         cent_processor: Any,
         centrifuge_id: str = "Centrifuge1",
         generate_plots: bool = True,
+        step_only_pass: bool = True,
+        peak_abs_range: Optional[Tuple[float, float]] = None,
     ) -> Dict[str, Any]:
         """
         导出单轴解析的过程文件：
         1. CrashSensor_{cent}_ProcessedData2_{axis}_{ts}.csv (各通道多台阶自适应解析汇总表)
         2. Process_Files/{axis}/{chip}_{axis}_Waveform.png (纵坐标=码值 LSB，横坐标=点的个数，含台阶标注)
+        说明:
+        - Centrifuge1 单轴解析支持严格台阶数门禁 + 峰值平台均值_LSB 范围校验 (peak_abs_range=(80, 130))；
+        - Centrifuge2 单轴解析默认 step_only_pass=True、peak_abs_range=None (有台阶即 Pass)。
         """
         os.makedirs(lot_dir, exist_ok=True)
         try:
@@ -1059,9 +1303,37 @@ class ResultConsolidator:
             pres = info.get("plateau_res", {})
             peak_m = info.get("peak_mean")
             is_fault = bool(info.get("is_fault", False))
-            fault_str = "; ".join(info.get("fault_reasons", [])) if is_fault else "-"
+            diag_reasons = list(info.get("fault_reasons", []))
+            diag_str = "; ".join(diag_reasons) if diag_reasons else "-"
             nz = pres.get("nonzero_plateaus", [])
             step_str = " | ".join([f"{p['mean']:.2f}({p['count']}点)" for p in nz]) if nz else "-"
+
+            has_step = (len(nz) >= 1) and (peak_m is not None)
+            fail_reasons: List[str] = []
+            if not ser and not has_step:
+                status_str = "NoData"
+                err_reason = "无波形数据"
+                single_pass = False
+                plot_fail_tag = "无波形数据"
+            else:
+                if not has_step:
+                    fail_reasons.append("未检测到有效加速度台阶")
+                elif (not step_only_pass) and is_fault:
+                    fail_reasons.extend(diag_reasons or ["台阶异常/跳变"])
+                if has_step and peak_abs_range is not None:
+                    p_min, p_max = float(peak_abs_range[0]), float(peak_abs_range[1])
+                    if abs(float(peak_m)) < p_min or abs(float(peak_m)) > p_max:
+                        fail_reasons.append(f"峰值平台均值超限(|{peak_m:.2f}|不在[{p_min:g},{p_max:g}] LSB)")
+
+                single_pass = len(fail_reasons) == 0
+                status_str = "Passed" if single_pass else "Fail"
+                err_reason = "-" if single_pass else "; ".join(fail_reasons)
+                plot_fail_tag = None if single_pass else ("; ".join(fail_reasons))
+
+            if s in analysis_map:
+                analysis_map[s]["has_step"] = has_step
+                analysis_map[s]["single_axis_pass"] = single_pass
+                analysis_map[s]["single_axis_fail_reason"] = err_reason
 
             proc2_rows.append({
                 "工位": s,
@@ -1079,8 +1351,9 @@ class ResultConsolidator:
                 "0g基线均值_LSB": f"{pres['mean_0']:.2f}" if pres.get("mean_0") is not None else "-",
                 "各台阶稳态均值_LSB": step_str,
                 "峰值平台均值_LSB": f"{peak_m:.2f}" if peak_m is not None else "-",
-                "状态": "Fail" if is_fault else ("Passed" if peak_m is not None else "NoData"),
-                "异常原因": fault_str,
+                "状态": status_str,
+                "异常原因": err_reason,
+                "波形诊断备注": diag_str,
             })
 
             if generate_plots and len(ser) > 0:
@@ -1091,6 +1364,8 @@ class ResultConsolidator:
                     plateau_res=pres,
                     title=f"{centrifuge_id} {axis} | B{b_id}-S{s_id} ({dev_code}) | 识别台阶数: {len(nz)}",
                     output_path=p_path,
+                    step_only_pass=step_only_pass,
+                    fail_tag=plot_fail_tag,
                 )
                 plot_files.append(p_path)
 
@@ -1699,31 +1974,25 @@ class ResultConsolidator:
                 return ""
             return c.lstrip("0")
 
-        r2_by_code: Dict[str, int] = {}
-        r2_by_slot: Dict[int, int] = {}
+        r2_by_code: Dict[str, List[int]] = {}
         for idx, r2 in enumerate(rows2):
             nc2 = _norm_code(r2["device_code_11"])
             if nc2:
-                r2_by_code.setdefault(nc2, idx)
-            if r2["slot_index"] >= 0:
-                r2_by_slot.setdefault(r2["slot_index"], idx)
+                r2_by_code.setdefault(nc2, []).append(idx)
 
+        # 严禁同槽位兜底：仅按有效器件码严格一一配对，无有效器件码直接判 Fail，且仅以“峰值平台均值_LSB”与“状态”两列为参考
         consumed_r2 = set()
         paired_pairs: List[Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]] = []
 
         for r1 in rows1:
             nc1 = _norm_code(r1["device_code_11"])
             m_idx = None
-            if nc1 and nc1 in r2_by_code and r2_by_code[nc1] not in consumed_r2:
-                m_idx = r2_by_code[nc1]
-            elif r1["slot_index"] in r2_by_slot and r2_by_slot[r1["slot_index"]] not in consumed_r2:
-                m_idx = r2_by_slot[r1["slot_index"]]
-
-            if m_idx is not None:
-                consumed_r2.add(m_idx)
-                paired_pairs.append((r1, rows2[m_idx]))
-            else:
-                paired_pairs.append((r1, None))
+            if nc1 and nc1 in r2_by_code:
+                avail = [idx2 for idx2 in r2_by_code[nc1] if idx2 not in consumed_r2]
+                if avail:
+                    m_idx = avail[0]
+                    consumed_r2.add(m_idx)
+            paired_pairs.append((r1, rows2[m_idx] if m_idx is not None else None))
 
         for idx, r2 in enumerate(rows2):
             if idx not in consumed_r2:
@@ -1733,13 +2002,16 @@ class ResultConsolidator:
         summary_rows: List[Dict[str, Any]] = []
 
         for r1, r2 in paired_pairs:
-            ref = r1 or r2
-            if ref is None:
+            # 位置摆放按 Axis2 物理工位为准 (无 Axis2 时回退到 Axis1)，方便操作员对照当前工装直接拣选 Pass/Fail 芯片
+            pos_ref = r2 or r1
+            if pos_ref is None:
                 continue
-            slot_idx = ref["slot_index"]
-            b_id = ref["board_id"]
-            s_id = ref["sensor_id"]
-            fixture = ref["fixture_type"]
+            slot_idx = pos_ref["slot_index"]
+            b_id = pos_ref["board_id"]
+            s_id = pos_ref["sensor_id"]
+            can_id = pos_ref["can_id"]
+            # 工装极性分区优先沿用 Axis1 (保证极性门禁 P: Axis1>0/Axis2<0, N: Axis1<0/Axis2>0 一致)
+            fixture = (r1 or r2)["fixture_type"]
             c1_str = r1["device_code_11"] if r1 else ""
             c2_str = r2["device_code_11"] if r2 else ""
             # 优先保留含前导零的完整芯片编号 (防止 Excel 另存把 00035810001 变成 35810001)
@@ -1748,9 +2020,11 @@ class ResultConsolidator:
             else:
                 dev_code = c1_str or c2_str or "00000000000"
             uid = (r1["uid_32"] if (r1 and r1["uid_32"] != "-") else None) or (r2["uid_32"] if r2 else "-")
-            can_id = ref["can_id"]
 
+            has_valid_code = bool(_norm_code(dev_code))
             fault_msgs = []
+            if not has_valid_code:
+                fault_msgs.append("无有效器件ID(严禁同槽位兜底)")
             if r1 and r1["is_fail"]:
                 fault_msgs.append("Axis1未通过(Fail)")
             if r2 and r2["is_fail"]:
@@ -1769,6 +2043,8 @@ class ResultConsolidator:
                 "board_id": b_id,
                 "sensor_id": s_id,
                 "slot_index": slot_idx,
+                "has_axis1": r1 is not None,
+                "has_axis2": r2 is not None,
                 "fixture_type": fixture,
                 "is_valid": is_valid,
                 "error_type": "单轴数据未Pass" if not is_valid else "",

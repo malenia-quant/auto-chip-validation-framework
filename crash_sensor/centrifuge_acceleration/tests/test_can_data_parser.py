@@ -231,5 +231,20 @@ class TestCentrifugeCANParser:
         assert series[4] == []
         assert series[5] == [-1.0]
 
+    def test_cfg28_mfg_date_1based_week_decoding(self):
+        """修改16 261201-第2项: 校验 000035840054 (CFG28=0x3584 -> 2026年第48周星期4) 解析为 2026-11-26 而非 2026-12-03"""
+        parser = CentrifugeCANParser()
+        # 0x3584 -> year=26, week=48, day=4 -> 2026-11-26 (周四)
+        cfg28_54 = 0x3584
+        d_str, desc = parser._decode_mfg_date((cfg28_54 >> 9) & 0x7F, (cfg28_54 >> 3) & 0x3F, cfg28_54 & 0x07)
+        assert d_str == "2026-11-26"
+        assert "2026年 第48周 星期4" == desc
+
+        # 0x3581 -> year=26, week=48, day=1 -> 2026-11-23 (周一)
+        cfg28_81 = 0x3581
+        d_str2, _ = parser._decode_mfg_date((cfg28_81 >> 9) & 0x7F, (cfg28_81 >> 3) & 0x3F, cfg28_81 & 0x07)
+        assert d_str2 == "2026-11-23"
+
+
 
 

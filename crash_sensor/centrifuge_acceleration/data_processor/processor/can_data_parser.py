@@ -157,10 +157,12 @@ class CentrifugeCANParser(CG904DataParser):
         slot_data = {}
         abnormal_list = []
 
-        with open(csv_file, mode="r", encoding="utf-8-sig") as infile:
+        with open(csv_file, mode="r", encoding="utf-8-sig", errors="replace") as infile:
             reader = csv.DictReader(infile)
             for row_idx, raw_row in enumerate(reader, start=1):
-                row = {(k.strip() if isinstance(k, str) else k): v for k, v in raw_row.items()}
+                if not raw_row:
+                    continue
+                row = {(k.strip() if isinstance(k, str) else k): (v if isinstance(v, str) else "") for k, v in raw_row.items()}
                 # 兼容多种常见的 CAN 报文 CSV 列名命名 (如 ZLG zcanpro 生成的 ID/Data_Hex 或产线格式 MAKE_CAN_ID(HEX)/DATA(HEX))
                 can_id_raw = (
                     row.get("MAKE_CAN_ID(HEX)") or row.get("ID") or row.get("can_id")
