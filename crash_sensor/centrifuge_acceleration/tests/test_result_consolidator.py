@@ -478,7 +478,10 @@ class TestResultConsolidatorAndMerger:
         assert normal[0]["Reg_57"] == "69"
         assert normal[0]["Reg_55"] == "00"
         assert normal[0]["Reg_54"] == "00"
-        assert normal[0]["Reg_3d"] == "F1"
+        assert normal[0]["Reg_3d"] == "D1"
+        assert normal[0]["Reg_64"] == "03"
+        assert normal[0]["Reg_5e"] == "07"
+        assert normal[0]["Reg_33"] == "10"
 
         lot_dir = os.path.join(str(tmp_path), "LOT1")
         reg_art = consolidator.export_per_chip_register_configs(
@@ -493,7 +496,10 @@ class TestResultConsolidatorAndMerger:
         assert os.path.exists(reg_art["chip_files"][0])
         assert os.path.exists(reg_art["summary_csv"])
         txt_content = open(reg_art["chip_files"][0], "r", encoding="utf-8").read()
-        assert txt_content == "5B 59\n5A A3\n58 C8\n57 69\n55 00\n54 00\n3D F1\n3A 24\n39 0E\n37 00\n36 00\n"
+        assert "5B 59\n5A A3\n58 C8\n57 69\n55 00\n54 00\n" in txt_content
+        assert "3D D1\n" in txt_content
+        assert "64 03\n63 E8\n" in txt_content
+        assert "33 10\n69 -5 >=10\n" in txt_content
         # 验证汇总 CSV 中 000035810005 带 \t 防 Excel 吞高位 0 保护
         raw_csv = open(reg_art["summary_csv"], "r", encoding="utf-8-sig").read()
         assert "\t000035810005" in raw_csv
@@ -798,6 +804,37 @@ class TestResultConsolidatorAndMerger:
         paired_noid, _ = consolidator.pair_processed_data2_files(str(p2_noid1), str(p2_noid2), lot_id="LOT6")
         assert len(paired_noid) == 2
         assert all(r["is_valid"] is False for r in paired_noid)
+
+    def test_chip_id_yield_master_dedup_and_rework_update(self, tmp_path):
+        """修改18-第2项: 按芯片编号去重判定 Pass/Fail 总表，首次 Fail 复测 Pass 后更新为最新日期 Pass，绝不重复计数"""
+        consolidator = ResultConsolidator(base_output_dir=str(tmp_path))
+
+        # Day 1 LOT1: 000035810001 Pass, 000035810002 Fail
+        s1 = consolidator.upsert_chip_yield_records(
+            [
+                {"chip_code": "35810001", "status": "Pass", "reason": "-"},
+                {"chip_code": "000035810002", "status": "Fail", "reason": "缺轴待复测"},
+            ],
+            date_str="2026-12-01",
+            lot_id="LOT1",
+        )
+        assert s1["has_master"] is True
+        assert s1["today_pass"] == 1 and s1["today_fail"] == 1
+        assert s1["all_pass"] == 1 and s1["all_fail"] == 1
+
+        # Day 2 Rework: 000035810002 复测 Pass -> 总表中该芯片由 Fail 翻转为 Pass 且日期更新为 2026-12-02
+        s2 = consolidator.upsert_chip_yield_records(
+            [{"chip_code": "000035810002", "status": "Pass", "reason": "-"}],
+            date_str="2026-12-02",
+            lot_id="LOT1_Rework",
+        )
+        assert s2["all_pass"] == 2 and s2["all_fail"] == 0
+        assert s2["today_pass"] == 1 and s2["today_fail"] == 0
+
+        # 回看 Day 1: 仅剩 000035810001 留在 Day 1 (1 Pass, 0 Fail)，历史 Fail 已被最新复测结果覆盖消减
+        s_day1 = consolidator.load_chip_yield_stats(date_str="2026-12-01")
+        assert s_day1["today_pass"] == 1 and s_day1["today_fail"] == 0
+        assert s_day1["all_pass"] == 2 and s_day1["all_fail"] == 0
 
 
 

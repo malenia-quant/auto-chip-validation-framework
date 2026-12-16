@@ -80,15 +80,23 @@ def test_gui_initialization_and_tabs(tmp_path):
         # 6. 修改16: 二次烧录开启 SOC 仅测 160g 单台阶，自定义序列默认值应为 -160 160，固定步长为 160.0
         assert app.c2_custom_seq_var.get() == "-160 160"
 
-        # 7. 验证参数输入控件与变量绑定
+        # 7. 验证参数输入控件与变量绑定 (含修改19-第2/4项: 160g 偏离零位 320±5 LSB 阈值)
         assert app.c2_zero_p_var.get() == 35.0
         assert app.c2_zero_n_var.get() == -35.0
+        assert app.c2_target_160g_var.get() == 320.0
+        assert app.c2_tol_160g_var.get() == 5.0
         assert app.c2_fixed_step_var.get() == 160.0
-        # 修复问题9: 正负阈值、步进、固定步长、自定义序列输入框长度保持一致
+        # 修复问题9 & 修改19-第4项: 正负阈值、步进、固定步长、自定义序列、160g目标及偏差输入框长度保持一致
         assert app.entry_c2_zero_p.cget('width') == app.entry_c2_zero_n.cget('width')
         assert app.entry_c2_zero_p.cget('width') == app.c2_mode_combo.cget('width')
         assert app.entry_c2_zero_p.cget('width') == app.entry_c2_fixed_step.cget('width')
         assert app.entry_c2_zero_p.cget('width') == app.entry_c2_custom_seq.cget('width')
+        assert app.entry_c2_zero_p.cget('width') == app.entry_c2_target_160g.cget('width')
+        assert app.entry_c2_zero_p.cget('width') == app.entry_c2_tol_160g.cget('width')
+
+        # 修改18-第1项: 验证右侧 22 通道 Pass/Fail 矩阵宽度已放大至 26，防止左右截断
+        assert app.c2_channel_matrix.status_labels[(2, 1)].cget("width") == 26
+        assert app.c1_channel_matrix.status_labels[(2, 1)].cget("width") == 26
 
 
         # 8. 验证结构与尺寸需求：
@@ -169,12 +177,20 @@ def test_gui_initialization_and_tabs(tmp_path):
         assert "批量修改寄存器TXT" in app.btn_batch_patch_reg.cget("text")
         from gui import RegisterPatchDialog
         dlg = RegisterPatchDialog(app)
-        # 修改16-第8项: 批量修改寄存器TXT弹窗高度增大 (minsize=1200x720) 且默认附加 3D F1 / 3A 24 / 39 0E / 37 00 / 36 00
+        # 修改16-第8项 & 修改19-第1项: 批量修改寄存器TXT弹窗默认加载二次烧录预设 (3D D1 关闭慢偏 + 图3全套默认寄存器)
         assert dlg.minsize() == (1200, 720)
-        for token in ("3D F1", "3A 24", "39 0E", "37 00", "36 00"):
+        assert dlg.burn_preset_var.get() == "burn2"
+        for token in ("3D D1", "64 03", "63 E8", "5E 07", "5D DF", "40 24", "3F 82", "3A 24", "39 0E", "33 10", "69 -5 >=10"):
             assert token in dlg.txt_rules.get("1.0", tk.END)
             assert token in dlg.txt_extra_rules.get("1.0", tk.END)
-        # 验证 per_chip 模式下配置目录留空时自动回退到仅按配置框修改全部器件
+        # 验证切换到三次烧录预设 (开启慢偏出货) 时 3D 自动切换为 F1
+        dlg.burn_preset_var.set("burn3")
+        dlg._apply_burn_preset()
+        assert "3D F1" in dlg.txt_rules.get("1.0", tk.END)
+        assert "3D F1" in dlg.txt_extra_rules.get("1.0", tk.END)
+        # 切回二次烧录预设验证 per_chip 回退参数
+        dlg.burn_preset_var.set("burn2")
+        dlg._apply_burn_preset()
         dlg.selected_files = [__file__]
         dlg.mode_var.set("per_chip")
         dlg.config_dir_var.set("")
@@ -183,8 +199,42 @@ def test_gui_initialization_and_tabs(tmp_path):
         g_upd, pc_dir, _, _ = params
         assert pc_dir is None
         assert g_upd.get("3a") == "24"
-        assert g_upd.get("3d") == "F1"
+        assert g_upd.get("3d") == "D1"
+        assert g_upd.get("69") == "-5 >=10"
         dlg.destroy()
+
+        # 验证底部新增“对称归零重算TXT”按钮与独立弹窗 SymmetricRecalcRegisterDialog
+        assert hasattr(app, "btn_symmetric_recalc_reg")
+        assert "对称归零重算TXT" in app.btn_symmetric_recalc_reg.cget("text")
+        from gui import SymmetricRecalcRegisterDialog
+        sym_dlg = SymmetricRecalcRegisterDialog(app)
+        assert sym_dlg.minsize() == (1060, 660)
+        assert sym_dlg.export_csv_var.get() is True
+        assert sym_dlg.in_place_var.get() is False
+
+        # 构造一个测试 TXT，走弹窗预览与批量执行链路 (mock os.startfile 避免弹出资源管理器)
+        sample_txt = tmp_path / "000035810099-after-calibration.txt"
+        sample_txt.write_text(
+            "3d F1\n69 12\n5b 58\n5a 0A\n58 C2\n57 56\n55 00\n54 00\n",
+            encoding="utf-8",
+        )
+        sym_dlg._add_files([str(sample_txt)])
+        assert len(sym_dlg.selected_files) == 1
+        sym_dlg._preview_first()
+        preview_content = sym_dlg.txt_preview.get("1.0", tk.END)
+        assert "5870" in preview_content
+        assert "10127" in preview_content
+
+        with patch("os.startfile"):
+            sym_dlg._execute_batch_recalc()
+        out_sym_dir = tmp_path / "symmetric-recalc"
+        out_sym_file = out_sym_dir / "000035810099-after-calibration.txt"
+        assert out_sym_file.exists()
+        assert "5a 70" in out_sym_file.read_text(encoding="utf-8")
+        assert "69 12" in out_sym_file.read_text(encoding="utf-8")
+        csv_files = list(out_sym_dir.glob("Symmetric_Recalc_Summary_*.csv"))
+        assert len(csv_files) == 1
+        sym_dlg.destroy()
 
         # 验证 C2 专用的 160g 单台阶处理器不干扰 C1 的 2 台阶 (80/160g) 配置
         c2_proc = app._build_c2_processor()

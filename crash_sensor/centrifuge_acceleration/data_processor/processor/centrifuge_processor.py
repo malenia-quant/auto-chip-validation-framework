@@ -158,6 +158,79 @@ class CentrifugeProcessor:
             return float(np.mean(inliers))
         return float(np.mean(seg))
 
+    def _find_poweron_settle_index(self, arr: np.ndarray) -> int:
+        """
+        修改19-第3项: 过滤最开始上电不稳定期的大幅跳变与暂态毛刺。
+        仅扫描波形最开头的一小段上电启动窗，检测是否存在上电初始大跳变/剧烈抖动；
+        若开头确实存在不稳定跳变且随后进入稳定 0g 区间，返回稳定起点的索引以剔除上电暂态，
+        既防止误触发 Span>100 跳变 Fail，又确保 0g 零位均值不受上电跳变污染。
+        若开头本身已稳定 (或波形无 0g 启动段)，返回 0 不做多余裁切。
+        """
+        n = len(arr)
+        if n < 30:
+            return 0
+
+        if n >= 2000:
+            max_scan = min(2500, max(80, int(n * 0.08)))
+            win = min(40, max(12, max_scan // 25))
+        else:
+            max_scan = min(120, max(15, int(n * 0.18)))
+            win = min(12, max(5, max_scan // 4))
+
+        if max_scan <= win + 2:
+            return 0
+
+        def _is_settled_zero_window(seg: np.ndarray) -> bool:
+            med = float(np.median(seg))
+            if abs(med) >= 45.0:
+                return False
+            ptp = float(np.max(seg) - np.min(seg))
+            if ptp > 12.0:
+                return False
+            if float(np.std(seg)) > 4.0:
+                return False
+            if len(seg) > 1 and float(np.max(np.abs(np.diff(seg)))) > 10.0:
+                return False
+            return True
+
+        # 如果开头首个窗口本身已处于稳定 0g 状态，且窗口内没有相对后续稳定零位的显著偏移，则无需裁切
+        first_win = arr[:win]
+        if _is_settled_zero_window(first_win):
+            # 额外复核开头首个窗口与稍后稳定零位是否存在明显上电台阶漂移 (例如上电初始卡在 +25 后跳回 0)
+            later_start = min(max_scan - win, max(win, win * 2))
+            later_win = arr[later_start : later_start + win]
+            if _is_settled_zero_window(later_win):
+                if abs(float(np.median(first_win)) - float(np.median(later_win))) <= 6.0:
+                    return 0
+            else:
+                return 0
+
+        # 开头存在上电不稳定跳变或暂态漂移，向后搜索首个稳定 0g 窗口
+        step = 5 if n >= 2000 else 1
+        found_idx = -1
+        for i in range(1, max_scan - win + 1, step):
+            if _is_settled_zero_window(arr[i : i + win]):
+                # 若使用步长 5，回退精定位首个稳定点
+                if step > 1:
+                    exact = i
+                    for j in range(max(1, i - step + 1), i):
+                        if _is_settled_zero_window(arr[j : j + win]):
+                            exact = j
+                            break
+                    found_idx = exact
+                else:
+                    found_idx = i
+                break
+
+        if found_idx <= 0:
+            return 0
+
+        # 在首个稳定点后附加少量稳定裕量 (确保仍处于稳定 0g 区间内，绝不越界切入加速段)
+        margin = min(max(3, self.discard_frames // 2), max(0, (max_scan - found_idx - win) // 2))
+        if margin > 0 and _is_settled_zero_window(arr[found_idx + margin : found_idx + margin + win]):
+            return int(found_idx + margin)
+        return int(found_idx)
+
     def detect_adaptive_plateaus(self, series: np.ndarray) -> Dict[str, Any]:
         """
         高鲁棒自适应多段阶跃与稳态平台提取核心算法 (向量化 O(N)):
@@ -188,6 +261,7 @@ class CentrifugeProcessor:
             "error_code_count": 0,
             "max_consecutive_errors": 0,
             "max_valid_jump": 0.0,
+            "poweron_trimmed_points": 0,
             "is_fault": False,
             "fault_reasons": [],
         }
@@ -232,6 +306,14 @@ class CentrifugeProcessor:
             result["is_fault"] = True
             result["fault_reasons"].append(f"剔除错误码后有效数据不足({n}点)")
             return result
+
+        # 1b. 修改19-第3项: 过滤最开始上电不稳定期的大幅跳变 (避免上电暂态误判跳变 Fail 或污染 0g 零位均值)
+        poweron_trim = self._find_poweron_settle_index(arr)
+        if poweron_trim > 0 and (n - poweron_trim) >= self.min_length:
+            arr = arr[poweron_trim:]
+            orig_indices = orig_indices[poweron_trim:]
+            n = len(arr)
+            result["poweron_trimmed_points"] = int(poweron_trim)
 
         # 2. 有效序列异常跳变检测 (Span > 100 视为错误跳变 Fail)
         valid_diffs = np.abs(np.diff(arr))
@@ -708,8 +790,24 @@ class CentrifugeProcessor:
 
         p_0_raw = [p for p in merged_plateaus if p["abs_mean"] < zero_thresh]
         if p_0_raw:
-            total_0_cnt = sum(p["count"] for p in p_0_raw)
-            baseline_0 = sum(p["mean"] * p["count"] for p in p_0_raw) / max(1, total_0_cnt)
+            # 修改19-第3项: 对零位平台(尤其是开头上电 0g 段)做稳健重核，剥离开头残留的上电稳定过渡段，
+            # 仅基于已完全稳定的 0g 核心区计算稳健均值，避免上电初始跳变/缓慢收敛拉偏零位。
+            zero_weighted_sum = 0.0
+            zero_total_cnt = 0
+            for zp in p_0_raw:
+                z_seg = arr[zp["c_start"] : zp["c_end"]]
+                if len(z_seg) >= 20 and zp["c_start"] <= max(50, int(n * 0.05)):
+                    # 开头上电 0g 段额外裁去前段上电收敛区 (25% 或 discard_frames，上限为段长一半)
+                    head_cut = min(len(z_seg) // 2, max(int(self.discard_frames), int(len(z_seg) * 0.25)))
+                    z_core = z_seg[head_cut:]
+                    if len(z_core) >= 8:
+                        z_seg = z_core
+                z_m = self._robust_trimmed_mean(z_seg)
+                zp["mean"] = z_m
+                zp["abs_mean"] = abs(z_m)
+                zero_weighted_sum += z_m * len(z_seg)
+                zero_total_cnt += len(z_seg)
+            baseline_0 = zero_weighted_sum / max(1, zero_total_cnt)
             result["mean_0"] = float(baseline_0)
         else:
             baseline_0 = 0.0

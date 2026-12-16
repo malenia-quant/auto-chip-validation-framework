@@ -140,38 +140,74 @@ OTHER_REG    31 30  DATA: 16h0001
             "57": "69",
             "55": "00",
             "54": "00",
-            "3d": "F1",
-            "3a": "24",
-            "39": "0E",
-            "37": "00",
-            "36": "00",
+            **CalibrationProcessor.BURN2_EXTRA_REGISTERS,
         }
+        # 修改19-第1项: 二次烧录默认 3D=D1(关闭慢偏测试), 三次烧录默认 3D=F1(开启慢偏出货)，两者仅 3D 不同
+        burn2_cfg = CalibrationProcessor.get_preset_extra_registers("burn2")
+        burn3_cfg = CalibrationProcessor.get_preset_extra_registers("burn3")
+        assert burn2_cfg["3d"] == "D1"
+        assert burn3_cfg["3d"] == "F1"
+        assert {k: v for k, v in burn2_cfg.items() if k != "3d"} == {k: v for k, v in burn3_cfg.items() if k != "3d"}
+        for k_exp, v_exp in [
+            ("64", "03"), ("63", "E8"), ("61", "00"), ("60", "0A"),
+            ("5e", "07"), ("5d", "DF"), ("4b", "14"), ("49", "00"),
+            ("40", "24"), ("3f", "82"), ("3a", "24"), ("39", "0E"),
+            ("37", "00"), ("36", "00"), ("33", "10"), ("69", "-5 >=10"),
+        ]:
+            assert burn2_cfg[k_exp] == v_exp
 
         txt = processor.format_register_config_text(info["register_bytes"])
-        assert txt == "5B 59\n5A A3\n58 C8\n57 69\n55 00\n54 00\n3D F1\n3A 24\n39 0E\n37 00\n36 00\n"
+        assert "5B 59\n5A A3\n58 C8\n57 69\n55 00\n54 00\n" in txt
+        assert "64 03\n63 E8\n61 00\n60 0A\n5E 07\n5D DF\n4B 14\n49 00\n40 24\n3F 82\n3D D1\n3A 24\n39 0E\n37 00\n36 00\n33 10\n69 -5 >=10\n" in txt
         assert processor.parse_register_config_text(txt) == info["register_bytes"]
-        # 验证 1 位十六进制输入 (如 39 e) 自动补零并大写为 0E
-        assert processor.parse_register_config_text("3d f1\n3a 24\n39 e\n37 00\n36 00\n") == {
-            "3d": "F1", "3a": "24", "39": "0E", "37": "00", "36": "00"
+        # 验证 1 位十六进制输入 (如 39 e) 自动补零并大写为 0E，且支持相对偏移及下限如 69 -5 >=10 / 69 -5 min=10
+        assert processor.parse_register_config_text("3d f1\n3a 24\n39 e\n37 00\n36 00\n69 -5 min=10\n") == {
+            "3d": "F1", "3a": "24", "39": "0E", "37": "00", "36": "00", "69": "-5 >=10"
         }
 
-        # 场景 2 (修复问题15-第3项): 零位漂移误差扣除
-        # +160g 原始=98.0 (0g零位=-1.5) -> 净值=+99.5; -160g 原始=-100.0 (0g零位=-1.5) -> 净值=-98.5
-        info_z = processor.calculate_calibration_registers(98.0, -100.0, pos_zero_mean=-1.5, neg_zero_mean=-1.5)
+        # 场景 2 (修复问题15-第3项 + 对称归零升级):
+        # 1) 不对称正负向读数 (+98.0, -100.0) 在对称归零后，min_foc 与 max_foc 关于 32767 严格对称
+        info_asym = processor.calculate_calibration_registers(98.0, -100.0)
+        assert info_asym["min_foc_16bit"] + info_asym["max_foc_16bit"] == 2 * 32767
+        assert info_asym["half_span_foc_16bit"] == 10127
+        assert info_asym["min_foc_16bit"] == 22640  # 0x5870
+        assert info_asym["max_foc_16bit"] == 42894  # 0xA78E
+        assert info_asym["adj_min_hex"] == "5870"
+        assert info_asym["adj_32_hex"] == "0000C256"
+
+        # 2) 两轴存在不同零偏漂移 (pos_zero=-1.5, neg_zero=+0.5) 时，分别扣除零偏后 span 发生变化并体现在 min_foc 上
+        info_z = processor.calculate_calibration_registers(98.0, -100.0, pos_zero_mean=-1.5, neg_zero_mean=0.5)
         assert abs(info_z["net_pos_160g"] - 99.5) < 1e-6
-        assert abs(info_z["net_neg_160g"] - (-98.5)) < 1e-6
-        # 与不扣零偏相比，扣零偏后 min_foc 反映的是真实的 -98.5*1.5 而不是 -100*1.5
-        info_no_z = processor.calculate_calibration_registers(98.0, -100.0)
-        assert info_z["min_foc_16bit"] != info_no_z["min_foc_16bit"]
+        assert abs(info_z["net_neg_160g"] - (-100.5)) < 1e-6
+        assert abs(info_z["span"] - 300.0) < 1e-6
+        assert info_z["min_foc_16bit"] + info_z["max_foc_16bit"] == 2 * 32767
+        assert info_z["min_foc_16bit"] != info_asym["min_foc_16bit"]
 
     def test_surgical_register_txt_patch_no_extra_changes(self):
-        """验证附件 1.txt 格式精准修改: 仅修改目标寄存器(如 5b 01 -> 5b 02, 3d 00 -> 3d F1)，写入值全部保持大写，绝不改动其他行"""
-        original = "5b 01\r\n5a 02\r\n5c 03\r\n58 00\r\n57 00\r\n55 3c\r\n54 10\r\n3d 00\r\n01 ff  # keep comment\r\n"
-        updated, cnt, changes = CalibrationProcessor.patch_register_txt_content(original, {"5b": "0a", "3d": "f1"})
-        assert cnt == 2
-        assert changes == ["5b 01 -> 5b 0A", "3d 00 -> 3d F1"]
-        expected = "5b 0A\r\n5a 02\r\n5c 03\r\n58 00\r\n57 00\r\n55 3c\r\n54 10\r\n3d F1\r\n01 ff  # keep comment\r\n"
+        """验证附件 1.txt 格式精准修改: 仅修改目标寄存器(绝对值如 5b 0A / 3d F1 + 相对偏移如 69 -5: 17->12)，写入值全部保持大写，绝不改动其他行"""
+        original = "5b 01\r\n5a 02\r\n5c 03\r\n58 00\r\n57 00\r\n55 3c\r\n54 10\r\n3d 00\r\n69 17\r\n01 ff  # keep comment\r\n"
+        updated, cnt, changes = CalibrationProcessor.patch_register_txt_content(original, {"5b": "0a", "3d": "f1", "69": "-5"})
+        assert cnt == 3
+        assert changes == ["5b 01 -> 5b 0A", "3d 00 -> 3d F1", "69 17 -> 69 12 (-5)"]
+        expected = "5b 0A\r\n5a 02\r\n5c 03\r\n58 00\r\n57 00\r\n55 3c\r\n54 10\r\n3d F1\r\n69 12\r\n01 ff  # keep comment\r\n"
         assert updated == expected
+
+        # 验证寄存器 69 减法最低钳位 10 (0x10):
+        # 17-5=12, 15-5=10, 14-5->10(钳位), 10-5->10(钳位), 08-5->10(钳位)
+        for src_hex, exp_hex in [("17", "12"), ("15", "10"), ("14", "10"), ("10", "10"), ("08", "10")]:
+            out_explicit, _, _ = CalibrationProcessor.patch_register_txt_content(f"69 {src_hex}\n", {"69": "-5 >=10"})
+            assert out_explicit == f"69 {exp_hex}\n"
+            # 即使只写 69 -5，寄存器 69 默认下限仍为 10 (0x10)
+            out_default, _, _ = CalibrationProcessor.patch_register_txt_content(f"69 {src_hex}\n", {"69": "-5"})
+            assert out_default == f"69 {exp_hex}\n"
+
+        # 其他寄存器仍支持常规下限 00 钳位、显式 >= 下限与正向增量 (+4: 17 -> 1B)
+        rel_src = "6a 02\n6b 17\n6c 12\n"
+        rel_out, rel_cnt, _ = CalibrationProcessor.patch_register_txt_content(
+            rel_src, {"6a": "-5", "6b": "+4", "6c": "-5 >=10"}
+        )
+        assert rel_cnt == 3
+        assert rel_out == "6a 00\n6b 1B\n6c 10\n"
 
     def test_batch_patch_register_files_both_modes(self, tmp_path):
         """验证文件夹/批量选择 TXT 精准修改：支持统一规则修改与按芯片配置目录+附加寄存器(3D F1等)合并修改，全部大写"""
@@ -255,4 +291,154 @@ OTHER_REG    31 30  DATA: 16h0001
         assert res_multi["skipped_files"] == 0
         assert "5b 11" in (out4 / "000300020001-after-calibration.txt").read_text(encoding="utf-8")
         assert "5b AA" in (out4 / "000300020002-after-calibration.txt").read_text(encoding="utf-8")
+
+    def test_recalculate_symmetric_registers_from_txt_surgical(self):
+        """验证从现有 TXT 反推半跨度 a 并基于 32767±a 重算: 严格只修改 55/54/58/57/5B/5A 共 6 字节，不动其它任何寄存器/注释/换行符"""
+        # 构造一份原不对称标定后的 TXT:
+        # 原 min_foc = 22538 (0x580A), 原 max_foc = 42792 -> span = 20254, ratio = 49750 (0x0000C256)
+        # 反推: span_foc = 1007681536 / 49750 - 1 = 20253.90, a = 10126.95 -> a_int = 10127
+        # 新对称: new_min = 32767 - 10127 = 22640 (0x5870), new_max = 32767 + 10127 = 42894, new_ratio = 0x0000C256
+        orig_txt = (
+            "00 aa\r\n"
+            "36 00\r\n"
+            "37 00\r\n"
+            "39 0e\r\n"
+            "3a 24\r\n"
+            "3d f1\r\n"
+            "54 00\r\n"
+            "55 00\r\n"
+            "57 56\r\n"
+            "58 c2\r\n"
+            "5a 0a\r\n"
+            "5b 58\r\n"
+            "69 17  # keep untouched\r\n"
+        )
+        calc = CalibrationProcessor.recalculate_symmetric_registers_from_txt_content(orig_txt)
+        assert calc["ok"] is True
+        assert calc["old_min_hex"] == "580A"
+        assert calc["old_ratio_hex"] == "0000C256"
+        assert calc["half_span_a_int"] == 10127
+        assert calc["new_min_u16"] == 22640
+        assert calc["new_max_foc"] == 42894
+        assert calc["new_min_u16"] + calc["new_max_foc"] == 2 * 32767
+        assert calc["new_min_hex"] == "5870"
+        assert calc["new_maxh_hex"] == "0000"
+        assert calc["new_max_hex"] == "C256"
+        assert calc["replaced_count"] == 6
+
+        expected_txt = (
+            "00 aa\r\n"
+            "36 00\r\n"
+            "37 00\r\n"
+            "39 0e\r\n"
+            "3a 24\r\n"
+            "3d f1\r\n"
+            "54 00\r\n"
+            "55 00\r\n"
+            "57 56\r\n"
+            "58 C2\r\n"
+            "5a 70\r\n"
+            "5b 58\r\n"
+            "69 17  # keep untouched\r\n"
+        )
+        assert calc["updated_text"] == expected_txt
+
+        # 异常防护 1: 未标定默认文件 (55 3C, 54 10, 58 00, 57 00 -> ratio=0x3C100000 -> span_foc=0) 必须自动跳过拦截
+        uncalibrated_txt = "5b 00\n5a 00\n58 00\n57 00\n55 3c\n54 10\n"
+        res_uncal = CalibrationProcessor.recalculate_symmetric_registers_from_txt_content(uncalibrated_txt)
+        assert res_uncal["ok"] is False
+        assert "未标定" in res_uncal["error"] or "跨度异常" in res_uncal["error"]
+
+        # 异常防护 2: 缺少目标寄存器地址 -> 拒绝并报明缺失地址
+        missing_txt = "5b 58\n5a 0a\n58 c2\n57 56\n"
+        res_miss = CalibrationProcessor.recalculate_symmetric_registers_from_txt_content(missing_txt)
+        assert res_miss["ok"] is False
+        assert "55" in res_miss["error"] and "54" in res_miss["error"]
+
+    def test_batch_recalculate_symmetric_files_keep_name_and_csv(self, tmp_path):
+        """验证批量对称归零重算: 保持原文件名存入新建文件夹、跳过未标定文件、导出 UTF-8-SIG 对照 CSV 且保前导零"""
+        import csv
+
+        src_dir = tmp_path / "after-calibration"
+        src_dir.mkdir()
+        f_ok = src_dir / "000035810005-after-calibration.txt"
+        f_bad = src_dir / "000035810006-after-calibration.txt"
+
+        ok_content = (
+            "3d F1\n3a 24\n39 0E\n37 00\n36 00\n69 12\n"
+            "5b 58\n5a 0A\n58 C2\n57 56\n55 00\n54 00\n"
+        )
+        bad_content = "3d F1\n5b 00\n5a 00\n58 00\n57 00\n55 3C\n54 10\n"
+        f_ok.write_text(ok_content, encoding="utf-8")
+        f_bad.write_text(bad_content, encoding="utf-8")
+
+        res = CalibrationProcessor.batch_recalculate_symmetric_register_files(
+            target_txt_files=[str(f_ok), str(f_bad)],
+            output_dir=None,  # 默认在源目录下新建 symmetric-recalc 文件夹
+            in_place=False,
+            export_summary_csv=True,
+        )
+
+        assert res["total_files"] == 2
+        assert res["modified_files"] == 1
+        assert res["skipped_files"] == 1
+        assert res["total_replacements"] == 6
+
+        out_dir = src_dir / "symmetric-recalc"
+        assert os.path.normcase(res["output_dir"]) == os.path.normcase(str(out_dir))
+        # 保持原文件名不变，原文件不被破坏
+        out_ok = out_dir / "000035810005-after-calibration.txt"
+        assert out_ok.exists()
+        assert not (out_dir / "000035810006-after-calibration.txt").exists()
+        assert f_ok.read_text(encoding="utf-8") == ok_content
+
+        new_text = out_ok.read_text(encoding="utf-8")
+        assert "5b 58\n5a 70\n" in new_text
+        # 确认 3d/3a/39/37/36/69 未被改动
+        assert "3d F1\n3a 24\n39 0E\n37 00\n36 00\n69 12\n" in new_text
+
+        # 验证汇总对照 CSV 存在且内容正确 (保留前导 0000)
+        csv_path = res["summary_csv"]
+        assert csv_path and os.path.isfile(csv_path)
+        with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+        assert len(rows) == 2
+        assert rows[0]["文件名"] == "000035810005-after-calibration.txt"
+        assert rows[0]["芯片标识"].strip() == "000035810005"
+        assert rows[0]["状态"] == "Updated"
+        assert rows[0]["原_MIN(5B5A)"] == "580A"
+        assert rows[0]["新_MIN(5B5A)"] == "5870"
+        assert rows[0]["半跨度取整_a_int"] == "10127"
+        assert rows[1]["状态"] == "Skipped"
+
+    def test_extract_latest_calibration_txts_dedup(self, tmp_path):
+        """修改18-第3项: 从多天/多LOT目录一键提取每颗芯片最新标定TXT到单个便携迁移文件夹，跳过after-calibration并按最新覆盖"""
+        import time
+
+        root = tmp_path / "Centrifuge1" / "Data_Consolidation" / "2026"
+        d1 = root / "12" / "01" / "Normal_Lot" / "LOT1" / "Calibration_Registers"
+        d2 = root / "12" / "02" / "Normal_Lot" / "LOT2" / "Calibration_Registers"
+        skip_dir = root / "12" / "02" / "after-calibration"
+        d1.mkdir(parents=True)
+        d2.mkdir(parents=True)
+        skip_dir.mkdir(parents=True)
+
+        f1_old = d1 / "000035810005-calibration-data.txt"
+        f2_only = d1 / "000035810006-calibration-data.txt"
+        f1_new = d2 / "000035810005-calibration-data.txt"
+        f_skip = skip_dir / "000035810005-after-calibration.txt"
+
+        f1_old.write_text("5B 11\n5A 11\n58 22\n57 22\n55 00\n54 00\n", encoding="utf-8")
+        f2_only.write_text("5B 33\n5A 33\n58 44\n57 44\n55 00\n54 00\n", encoding="utf-8")
+        time.sleep(0.05)
+        f1_new.write_text("5B 99\n5A 88\n58 77\n57 66\n55 00\n54 00\n", encoding="utf-8")
+        f_skip.write_text("5B FF\n5A FF\n58 FF\n57 FF\n55 00\n54 00\n", encoding="utf-8")
+
+        dst = tmp_path / "Portable_Migration_TXTs"
+        res = CalibrationProcessor.extract_latest_calibration_txts(str(root), str(dst))
+        assert res["scanned_files"] == 3
+        assert res["unique_chips"] == 2
+        assert res["duplicate_overwritten"] == 1
+        assert (dst / "000035810005-calibration-data.txt").read_text(encoding="utf-8").startswith("5B 99")
+        assert (dst / "000035810006-calibration-data.txt").read_text(encoding="utf-8").startswith("5B 33")
 

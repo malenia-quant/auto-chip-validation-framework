@@ -373,11 +373,23 @@ class ResultConsolidator:
                         "Reg_57": reg_bytes.get("57", "-"),
                         "Reg_55": reg_bytes.get("55", "-"),
                         "Reg_54": reg_bytes.get("54", "-"),
-                        "Reg_3d": reg_bytes.get("3d", "F1"),
+                        "Reg_64": reg_bytes.get("64", "03"),
+                        "Reg_63": reg_bytes.get("63", "E8"),
+                        "Reg_61": reg_bytes.get("61", "00"),
+                        "Reg_60": reg_bytes.get("60", "0A"),
+                        "Reg_5e": reg_bytes.get("5e", "07"),
+                        "Reg_5d": reg_bytes.get("5d", "DF"),
+                        "Reg_4b": reg_bytes.get("4b", "14"),
+                        "Reg_49": reg_bytes.get("49", "00"),
+                        "Reg_40": reg_bytes.get("40", "24"),
+                        "Reg_3f": reg_bytes.get("3f", "82"),
+                        "Reg_3d": reg_bytes.get("3d", "D1"),
                         "Reg_3a": reg_bytes.get("3a", "24"),
                         "Reg_39": reg_bytes.get("39", "0E"),
                         "Reg_37": reg_bytes.get("37", "00"),
                         "Reg_36": reg_bytes.get("36", "00"),
+                        "Reg_33": reg_bytes.get("33", "10"),
+                        "Reg_69": reg_bytes.get("69", "-5 >=10"),
                         "状态": "Passed",
                         "完成时间": now_str,
                     })
@@ -941,6 +953,158 @@ class ResultConsolidator:
             "yield_rate": final_yr,
             "batches": len(out_rows),
             "file_path": csv_file,
+        }
+
+    # =========================================================================
+    # 修改18-第2项: 按芯片编号唯一索引的全局 Pass/Fail 总表 (Chip_Yield_Master.csv)
+    # 避免首次测试 Fail、复测 Pass 仍被重复计数；复测自动核对总表并更新为最新日期测试结果
+    # =========================================================================
+    def get_chip_yield_master_file(self, centrifuge_id: str = "Centrifuge1") -> str:
+        """获取按芯片编号去重的 Pass/Fail 总表路径"""
+        cons_dir = os.path.join(self.base_output_dir, centrifuge_id, "Data_Consolidation")
+        os.makedirs(cons_dir, exist_ok=True)
+        return os.path.join(cons_dir, "Chip_Yield_Master.csv")
+
+    @staticmethod
+    def _normalize_date_ymd(date_str: Optional[str]) -> str:
+        """统一格式化日期为 YYYY-MM-DD，便于总表当日/历史精确匹配"""
+        s = str(date_str or "").strip().replace("/", "-")
+        m = re.match(r"^(\d{4})-?(\d{1,2})-?(\d{1,2})$", s)
+        if m:
+            return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+        return datetime.datetime.now().strftime("%Y-%m-%d")
+
+    def _read_chip_yield_master_rows(self, master_file: str) -> Dict[str, Dict[str, Any]]:
+        """读取全局 Pass/Fail 总表，返回 {12位芯片编号: row_dict}"""
+        records: Dict[str, Dict[str, Any]] = {}
+        if not os.path.exists(master_file):
+            return records
+        try:
+            df = self._read_processed_data2_dataframe(master_file)
+            if df is None or df.empty or "芯片编号_HEX" not in df.columns:
+                return records
+            for _, r in df.iterrows():
+                code = self.normalize_device_code_12(r.get("芯片编号_HEX", ""))
+                if not code or set(code) == {"0"} or code == "-":
+                    continue
+                st_raw = str(r.get("最新状态", "")).strip().lower()
+                status = "Pass" if st_raw in ("pass", "passed", "ok", "normal") else "Fail"
+                try:
+                    cnt = int(float(str(r.get("测试次数", 1)).strip() or 1))
+                except Exception:
+                    cnt = 1
+                records[code] = {
+                    "芯片编号_HEX": code,
+                    "最新状态": status,
+                    "最新测试日期": self._normalize_date_ymd(r.get("最新测试日期", "")),
+                    "最新批次LOT": str(r.get("最新批次LOT", "")).strip(),
+                    "首次测试日期": self._normalize_date_ymd(r.get("首次测试日期", r.get("最新测试日期", ""))),
+                    "测试次数": max(1, cnt),
+                    "异常原因": str(r.get("异常原因", "-")).strip() or "-",
+                    "更新时间": str(r.get("更新时间", "")).strip(),
+                }
+        except Exception:
+            pass
+        return records
+
+    def upsert_chip_yield_records(
+        self,
+        chip_records: List[Dict[str, Any]],
+        date_str: Optional[str] = None,
+        lot_id: str = "",
+        centrifuge_id: str = "Centrifuge1",
+    ) -> Dict[str, Any]:
+        """
+        修改18-第2项: 按芯片编号更新全局 Pass/Fail 总表:
+        - chip_records 每项包含: {"chip_code": "000035810005", "status": "Pass"/"Fail", "reason": "..."}
+        - 若芯片已存在于总表 (如历史 Fail，本次复测 Pass): 直接覆盖更新为最新状态与最新测试日期，测试次数 +1，绝不重复计数；
+        - 若为新芯片: 追加写入总表。
+        """
+        master_file = self.get_chip_yield_master_file(centrifuge_id=centrifuge_id)
+        records = self._read_chip_yield_master_rows(master_file)
+        norm_date = self._normalize_date_ymd(date_str)
+        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        lot_clean = str(lot_id or "").strip()
+
+        updated_cnt = 0
+        for item in chip_records or []:
+            raw_code = item.get("chip_code") or item.get("芯片编号_HEX") or ""
+            code = self.normalize_device_code_12(raw_code)
+            if not code or set(code) == {"0"} or code == "-" or code.startswith("CH_"):
+                continue
+            st_raw = str(item.get("status") or item.get("最新状态") or "").strip().lower()
+            status = "Pass" if st_raw in ("pass", "passed", "ok", "normal") else "Fail"
+            reason = str(item.get("reason") or item.get("异常原因") or ("-" if status == "Pass" else "Fail")).strip() or "-"
+
+            if code in records:
+                prev = records[code]
+                records[code] = {
+                    "芯片编号_HEX": code,
+                    "最新状态": status,
+                    "最新测试日期": norm_date,
+                    "最新批次LOT": lot_clean or prev.get("最新批次LOT", ""),
+                    "首次测试日期": prev.get("首次测试日期") or norm_date,
+                    "测试次数": int(prev.get("测试次数", 1)) + 1,
+                    "异常原因": "-" if status == "Pass" else reason,
+                    "更新时间": now_str,
+                }
+            else:
+                records[code] = {
+                    "芯片编号_HEX": code,
+                    "最新状态": status,
+                    "最新测试日期": norm_date,
+                    "最新批次LOT": lot_clean,
+                    "首次测试日期": norm_date,
+                    "测试次数": 1,
+                    "异常原因": "-" if status == "Pass" else reason,
+                    "更新时间": now_str,
+                }
+            updated_cnt += 1
+
+        if updated_cnt > 0:
+            self._write_csv(master_file, list(records.values()))
+
+        return self.load_chip_yield_stats(date_str=norm_date, centrifuge_id=centrifuge_id)
+
+    def load_chip_yield_stats(
+        self,
+        date_str: Optional[str] = None,
+        centrifuge_id: str = "Centrifuge1",
+    ) -> Dict[str, Any]:
+        """
+        从按芯片编号去重的全局总表统计当日与全部唯一芯片的 Pass / Fail 数量。
+        """
+        master_file = self.get_chip_yield_master_file(centrifuge_id=centrifuge_id)
+        norm_date = self._normalize_date_ymd(date_str)
+        if not os.path.exists(master_file):
+            return {
+                "has_master": False,
+                "today_pass": 0,
+                "today_fail": 0,
+                "today_yield_rate": 0.0,
+                "all_pass": 0,
+                "all_fail": 0,
+                "all_yield_rate": 0.0,
+                "file_path": master_file,
+            }
+
+        records = self._read_chip_yield_master_rows(master_file)
+        t_pass = sum(1 for r in records.values() if r["最新测试日期"] == norm_date and r["最新状态"] == "Pass")
+        t_fail = sum(1 for r in records.values() if r["最新测试日期"] == norm_date and r["最新状态"] == "Fail")
+        a_pass = sum(1 for r in records.values() if r["最新状态"] == "Pass")
+        a_fail = sum(1 for r in records.values() if r["最新状态"] == "Fail")
+
+        t_tot = t_pass + t_fail
+        a_tot = a_pass + a_fail
+        return {
+            "has_master": True,
+            "today_pass": t_pass,
+            "today_fail": t_fail,
+            "today_yield_rate": (t_pass / t_tot * 100.0) if t_tot > 0 else 0.0,
+            "all_pass": a_pass,
+            "all_fail": a_fail,
+            "all_yield_rate": (a_pass / a_tot * 100.0) if a_tot > 0 else 0.0,
+            "file_path": master_file,
         }
 
     # =========================================================================
@@ -1684,6 +1848,17 @@ class ResultConsolidator:
             if not dev_code or set(dev_code) == {"0"}:
                 continue
 
+            default_extras = getattr(
+                calibration_processor,
+                "DEFAULT_EXTRA_REGISTERS",
+                {
+                    "64": "03", "63": "E8", "61": "00", "60": "0A",
+                    "5e": "07", "5d": "DF", "4b": "14", "49": "00",
+                    "40": "24", "3f": "82", "3d": "D1", "3a": "24",
+                    "39": "0E", "37": "00", "36": "00", "33": "10",
+                    "69": "-5 >=10",
+                },
+            )
             reg_bytes = {
                 "5b": item.get("Reg_5b"),
                 "5a": item.get("Reg_5a"),
@@ -1691,12 +1866,9 @@ class ResultConsolidator:
                 "57": item.get("Reg_57"),
                 "55": item.get("Reg_55"),
                 "54": item.get("Reg_54"),
-                "3d": item.get("Reg_3d") or "F1",
-                "3a": item.get("Reg_3a") or "24",
-                "39": item.get("Reg_39") or "0E",
-                "37": item.get("Reg_37") or "00",
-                "36": item.get("Reg_36") or "00",
             }
+            for ek, ev in default_extras.items():
+                reg_bytes[ek] = item.get(f"Reg_{ek}") or ev
             # 若 normal_list 中缺失字节字段，尝试从 Axis1/Axis2 均值反算 (并扣除各自 0g 零位均值)
             if any(not v or v == "-" for k, v in reg_bytes.items() if k in ("5b", "5a", "58", "57", "55", "54")):
                 try:
@@ -1725,7 +1897,16 @@ class ResultConsolidator:
                 adj_maxh_h = item.get("ADJ_MAXH_HEX(5554)", "-")
                 adj_32_h = item.get("ADJ_32_HEX", "-")
 
-            reg_bytes = {k: str(v).strip().upper().zfill(2)[-2:] for k, v in reg_bytes.items()}
+            norm_reg_bytes: Dict[str, str] = {}
+            for k, v in reg_bytes.items():
+                nv = (
+                    calibration_processor.normalize_register_rule_value(v)
+                    if hasattr(calibration_processor, "normalize_register_rule_value")
+                    else str(v).strip().upper()
+                )
+                if nv is not None:
+                    norm_reg_bytes[k] = nv
+            reg_bytes = norm_reg_bytes
             safe_code = dev_code.replace("/", "_").replace("\\", "_")
             txt_path = os.path.join(reg_dir, f"{safe_code}-calibration-data.txt")
             content = calibration_processor.format_register_config_text(reg_bytes)
@@ -1747,11 +1928,23 @@ class ResultConsolidator:
                 "57": reg_bytes["57"],
                 "55": reg_bytes["55"],
                 "54": reg_bytes["54"],
-                "3D": reg_bytes.get("3d", "F1"),
+                "64": reg_bytes.get("64", "03"),
+                "63": reg_bytes.get("63", "E8"),
+                "61": reg_bytes.get("61", "00"),
+                "60": reg_bytes.get("60", "0A"),
+                "5E": reg_bytes.get("5e", "07"),
+                "5D": reg_bytes.get("5d", "DF"),
+                "4B": reg_bytes.get("4b", "14"),
+                "49": reg_bytes.get("49", "00"),
+                "40": reg_bytes.get("40", "24"),
+                "3F": reg_bytes.get("3f", "82"),
+                "3D": reg_bytes.get("3d", "D1"),
                 "3A": reg_bytes.get("3a", "24"),
                 "39": reg_bytes.get("39", "0E"),
                 "37": reg_bytes.get("37", "00"),
                 "36": reg_bytes.get("36", "00"),
+                "33": reg_bytes.get("33", "10"),
+                "69": reg_bytes.get("69", "-5 >=10"),
                 "配置文件路径": os.path.abspath(txt_path),
             })
 
