@@ -158,6 +158,26 @@ class CentrifugeProcessor:
             return float(np.mean(inliers))
         return float(np.mean(seg))
 
+    @staticmethod
+    def _robust_zero_mode(seg: np.ndarray) -> float:
+        """
+        0g 零位众数 (Mode) 计算:
+        传感器输出为 10-bit 离散整数码值，静止 0g 段绝大部分点为同一整数 (如全为 -1)，
+        按众数提取 0g 零位可彻底免疫上电暂态、起转边缘点及偶发毛刺对均值的拉偏。
+        若出现多个频率相同的众数，优先选取最接近中位数的整数。
+        """
+        if len(seg) == 0:
+            return 0.0
+        rounded = np.rint(seg).astype(np.int64)
+        vals, counts = np.unique(rounded, return_counts=True)
+        max_cnt = int(np.max(counts))
+        top_vals = vals[counts == max_cnt]
+        if len(top_vals) == 1:
+            return float(top_vals[0])
+        med = float(np.median(seg))
+        best = min(top_vals, key=lambda v: (abs(float(v) - med), abs(float(v))))
+        return float(best)
+
     def _find_poweron_settle_index(self, arr: np.ndarray) -> int:
         """
         修改19-第3项: 过滤最开始上电不稳定期的大幅跳变与暂态毛刺。
@@ -790,11 +810,21 @@ class CentrifugeProcessor:
 
         p_0_raw = [p for p in merged_plateaus if p["abs_mean"] < zero_thresh]
         if p_0_raw:
-            # 修改19-第3项: 对零位平台(尤其是开头上电 0g 段)做稳健重核，剥离开头残留的上电稳定过渡段，
-            # 仅基于已完全稳定的 0g 核心区计算稳健均值，避免上电初始跳变/缓慢收敛拉偏零位。
-            zero_weighted_sum = 0.0
-            zero_total_cnt = 0
-            for zp in p_0_raw:
+            # 关键修复 (零位污染根因):
+            # 离心机降速滑行末端往往未完全停转 (例如正向停在 +5~+10 LSB、负向停在 -5~-10 LSB，均小于 zero_thresh)，
+            # 若把峰值后的降速残余段混入 0g 基线，会把正向 0g 拉正(如 +2.91)、负向 0g 拉负(如 -1.59)，
+            # 导致双轴扣零位后跨度被双边压缩、标定 ratio 偏大、二次实测 160g 整体超限 (>325 LSB)！
+            # 因此：当存在加速起转前的静止 0g 平台 (pre_spin_p0) 时，0g 零位必须严格只取起转前静止段，
+            # 绝不混入峰值后的降速滑行段；同时裁去开头上电稳定过渡区，仅取起转前完全稳定的核心区稳健均值。
+            first_nonzero_start = min(
+                (p["c_start"] for p in merged_plateaus if p["abs_mean"] >= zero_thresh),
+                default=n,
+            )
+            pre_spin_p0 = [p for p in p_0_raw if p["c_end"] <= first_nonzero_start]
+            zero_source_plateaus = pre_spin_p0 if pre_spin_p0 else p_0_raw
+
+            zero_segments: List[np.ndarray] = []
+            for zp in zero_source_plateaus:
                 z_seg = arr[zp["c_start"] : zp["c_end"]]
                 if len(z_seg) >= 20 and zp["c_start"] <= max(50, int(n * 0.05)):
                     # 开头上电 0g 段额外裁去前段上电收敛区 (25% 或 discard_frames，上限为段长一半)
@@ -802,12 +832,12 @@ class CentrifugeProcessor:
                     z_core = z_seg[head_cut:]
                     if len(z_core) >= 8:
                         z_seg = z_core
-                z_m = self._robust_trimmed_mean(z_seg)
+                z_m = self._robust_zero_mode(z_seg)
                 zp["mean"] = z_m
                 zp["abs_mean"] = abs(z_m)
-                zero_weighted_sum += z_m * len(z_seg)
-                zero_total_cnt += len(z_seg)
-            baseline_0 = zero_weighted_sum / max(1, zero_total_cnt)
+                zero_segments.append(z_seg)
+            all_zero_pts = np.concatenate(zero_segments) if zero_segments else np.array([], dtype=np.float64)
+            baseline_0 = self._robust_zero_mode(all_zero_pts)
             result["mean_0"] = float(baseline_0)
         else:
             baseline_0 = 0.0

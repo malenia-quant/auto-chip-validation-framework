@@ -373,23 +373,6 @@ class ResultConsolidator:
                         "Reg_57": reg_bytes.get("57", "-"),
                         "Reg_55": reg_bytes.get("55", "-"),
                         "Reg_54": reg_bytes.get("54", "-"),
-                        "Reg_64": reg_bytes.get("64", "03"),
-                        "Reg_63": reg_bytes.get("63", "E8"),
-                        "Reg_61": reg_bytes.get("61", "00"),
-                        "Reg_60": reg_bytes.get("60", "0A"),
-                        "Reg_5e": reg_bytes.get("5e", "07"),
-                        "Reg_5d": reg_bytes.get("5d", "DF"),
-                        "Reg_4b": reg_bytes.get("4b", "14"),
-                        "Reg_49": reg_bytes.get("49", "00"),
-                        "Reg_40": reg_bytes.get("40", "24"),
-                        "Reg_3f": reg_bytes.get("3f", "82"),
-                        "Reg_3d": reg_bytes.get("3d", "D1"),
-                        "Reg_3a": reg_bytes.get("3a", "24"),
-                        "Reg_39": reg_bytes.get("39", "0E"),
-                        "Reg_37": reg_bytes.get("37", "00"),
-                        "Reg_36": reg_bytes.get("36", "00"),
-                        "Reg_33": reg_bytes.get("33", "10"),
-                        "Reg_69": reg_bytes.get("69", "-5 >=10"),
                         "状态": "Passed",
                         "完成时间": now_str,
                     })
@@ -1848,17 +1831,8 @@ class ResultConsolidator:
             if not dev_code or set(dev_code) == {"0"}:
                 continue
 
-            default_extras = getattr(
-                calibration_processor,
-                "DEFAULT_EXTRA_REGISTERS",
-                {
-                    "64": "03", "63": "E8", "61": "00", "60": "0A",
-                    "5e": "07", "5d": "DF", "4b": "14", "49": "00",
-                    "40": "24", "3f": "82", "3d": "D1", "3a": "24",
-                    "39": "0E", "37": "00", "36": "00", "33": "10",
-                    "69": "-5 >=10",
-                },
-            )
+            # 合流标定生成的单芯片 TXT 仅保留 6 字节标定寄存器 (5B/5A/58/57/55/54)，
+            # 不写入其余控制/附加寄存器，避免污染原始标定配置文件 (附加寄存器统一在“批量修改寄存器TXT”功能中配置)
             reg_bytes = {
                 "5b": item.get("Reg_5b"),
                 "5a": item.get("Reg_5a"),
@@ -1867,8 +1841,6 @@ class ResultConsolidator:
                 "55": item.get("Reg_55"),
                 "54": item.get("Reg_54"),
             }
-            for ek, ev in default_extras.items():
-                reg_bytes[ek] = item.get(f"Reg_{ek}") or ev
             # 若 normal_list 中缺失字节字段，尝试从 Axis1/Axis2 均值反算 (并扣除各自 0g 零位均值)
             if any(not v or v == "-" for k, v in reg_bytes.items() if k in ("5b", "5a", "58", "57", "55", "54")):
                 try:
@@ -1898,7 +1870,8 @@ class ResultConsolidator:
                 adj_32_h = item.get("ADJ_32_HEX", "-")
 
             norm_reg_bytes: Dict[str, str] = {}
-            for k, v in reg_bytes.items():
+            for k in ("5b", "5a", "58", "57", "55", "54"):
+                v = reg_bytes.get(k)
                 nv = (
                     calibration_processor.normalize_register_rule_value(v)
                     if hasattr(calibration_processor, "normalize_register_rule_value")
@@ -1928,23 +1901,6 @@ class ResultConsolidator:
                 "57": reg_bytes["57"],
                 "55": reg_bytes["55"],
                 "54": reg_bytes["54"],
-                "64": reg_bytes.get("64", "03"),
-                "63": reg_bytes.get("63", "E8"),
-                "61": reg_bytes.get("61", "00"),
-                "60": reg_bytes.get("60", "0A"),
-                "5E": reg_bytes.get("5e", "07"),
-                "5D": reg_bytes.get("5d", "DF"),
-                "4B": reg_bytes.get("4b", "14"),
-                "49": reg_bytes.get("49", "00"),
-                "40": reg_bytes.get("40", "24"),
-                "3F": reg_bytes.get("3f", "82"),
-                "3D": reg_bytes.get("3d", "D1"),
-                "3A": reg_bytes.get("3a", "24"),
-                "39": reg_bytes.get("39", "0E"),
-                "37": reg_bytes.get("37", "00"),
-                "36": reg_bytes.get("36", "00"),
-                "33": reg_bytes.get("33", "10"),
-                "69": reg_bytes.get("69", "-5 >=10"),
                 "配置文件路径": os.path.abspath(txt_path),
             })
 

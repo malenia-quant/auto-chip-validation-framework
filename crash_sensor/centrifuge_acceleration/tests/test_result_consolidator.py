@@ -478,10 +478,8 @@ class TestResultConsolidatorAndMerger:
         assert normal[0]["Reg_57"] == "69"
         assert normal[0]["Reg_55"] == "00"
         assert normal[0]["Reg_54"] == "00"
-        assert normal[0]["Reg_3d"] == "D1"
-        assert normal[0]["Reg_64"] == "03"
-        assert normal[0]["Reg_5e"] == "07"
-        assert normal[0]["Reg_33"] == "10"
+        assert "Reg_3d" not in normal[0]
+        assert "Reg_64" not in normal[0]
 
         lot_dir = os.path.join(str(tmp_path), "LOT1")
         reg_art = consolidator.export_per_chip_register_configs(
@@ -495,11 +493,9 @@ class TestResultConsolidatorAndMerger:
         assert os.path.basename(reg_art["chip_files"][0]) == "000035810005-calibration-data.txt"
         assert os.path.exists(reg_art["chip_files"][0])
         assert os.path.exists(reg_art["summary_csv"])
+        # 合流标定生成的单芯片 TXT 仅含 6 行标定寄存器 (5B/5A/58/57/55/54)，不污染其它寄存器
         txt_content = open(reg_art["chip_files"][0], "r", encoding="utf-8").read()
-        assert "5B 59\n5A A3\n58 C8\n57 69\n55 00\n54 00\n" in txt_content
-        assert "3D D1\n" in txt_content
-        assert "64 03\n63 E8\n" in txt_content
-        assert "33 10\n69 -5 >=10\n" in txt_content
+        assert txt_content == "5B 59\n5A A3\n58 C8\n57 69\n55 00\n54 00\n"
         # 验证汇总 CSV 中 000035810005 带 \t 防 Excel 吞高位 0 保护
         raw_csv = open(reg_art["summary_csv"], "r", encoding="utf-8-sig").read()
         assert "\t000035810005" in raw_csv

@@ -232,7 +232,8 @@ class CalibrationProcessor:
         maxh_u16 = (adj_32 >> 16) & 0xFFFF
         max_u16 = adj_32 & 0xFFFF
 
-        # 全部十六进制字节值保持大写，并附带默认控制寄存器 (3D=F1, 3A=24, 39=0E, 37=00, 36=00, 69=-5 >=10)
+        # 合流标定仅输出 6 字节标度因数寄存器 (5B/5A/58/57/55/54，全部大写)；
+        # 其余控制/附加寄存器 (64..69、二次 3D=D1 / 三次 3D=F1) 统一在“批量修改寄存器TXT”功能中配置，避免污染原始标定文件
         register_bytes = {
             "5b": f"{(min_u16 >> 8) & 0xFF:02X}",
             "5a": f"{min_u16 & 0xFF:02X}",
@@ -240,7 +241,6 @@ class CalibrationProcessor:
             "57": f"{max_u16 & 0xFF:02X}",
             "55": f"{(maxh_u16 >> 8) & 0xFF:02X}",
             "54": f"{maxh_u16 & 0xFF:02X}",
-            **self.DEFAULT_EXTRA_REGISTERS,
         }
 
         return {

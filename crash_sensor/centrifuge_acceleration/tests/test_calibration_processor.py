@@ -133,6 +133,7 @@ OTHER_REG    31 30  DATA: 16h0001
         assert info["adj_32_hex"] == "0000C869"
         assert info["adj_maxh_hex"] == "0000"
         assert info["adj_max_hex"] == "C869"
+        # 合流标定仅输出 6 字节标度因数寄存器 (5B/5A/58/57/55/54)，不污染其它附加寄存器
         assert info["register_bytes"] == {
             "5b": "59",
             "5a": "A3",
@@ -140,9 +141,8 @@ OTHER_REG    31 30  DATA: 16h0001
             "57": "69",
             "55": "00",
             "54": "00",
-            **CalibrationProcessor.BURN2_EXTRA_REGISTERS,
         }
-        # 修改19-第1项: 二次烧录默认 3D=D1(关闭慢偏测试), 三次烧录默认 3D=F1(开启慢偏出货)，两者仅 3D 不同
+        # 修改19-第1项: 附加寄存器预设放于批量修改功能中——二次烧录默认 3D=D1(关闭慢偏测试), 三次烧录默认 3D=F1(开启慢偏出货)，两者仅 3D 不同
         burn2_cfg = CalibrationProcessor.get_preset_extra_registers("burn2")
         burn3_cfg = CalibrationProcessor.get_preset_extra_registers("burn3")
         assert burn2_cfg["3d"] == "D1"
@@ -157,9 +157,10 @@ OTHER_REG    31 30  DATA: 16h0001
             assert burn2_cfg[k_exp] == v_exp
 
         txt = processor.format_register_config_text(info["register_bytes"])
-        assert "5B 59\n5A A3\n58 C8\n57 69\n55 00\n54 00\n" in txt
-        assert "64 03\n63 E8\n61 00\n60 0A\n5E 07\n5D DF\n4B 14\n49 00\n40 24\n3F 82\n3D D1\n3A 24\n39 0E\n37 00\n36 00\n33 10\n69 -5 >=10\n" in txt
+        assert txt == "5B 59\n5A A3\n58 C8\n57 69\n55 00\n54 00\n"
         assert processor.parse_register_config_text(txt) == info["register_bytes"]
+        preset_txt = processor.format_preset_extra_text("burn2")
+        assert preset_txt == "64 03\n63 E8\n61 00\n60 0A\n5E 07\n5D DF\n4B 14\n49 00\n40 24\n3F 82\n3D D1\n3A 24\n39 0E\n37 00\n36 00\n33 10\n69 -5 >=10\n"
         # 验证 1 位十六进制输入 (如 39 e) 自动补零并大写为 0E，且支持相对偏移及下限如 69 -5 >=10 / 69 -5 min=10
         assert processor.parse_register_config_text("3d f1\n3a 24\n39 e\n37 00\n36 00\n69 -5 min=10\n") == {
             "3d": "F1", "3a": "24", "39": "0E", "37": "00", "36": "00", "69": "-5 >=10"

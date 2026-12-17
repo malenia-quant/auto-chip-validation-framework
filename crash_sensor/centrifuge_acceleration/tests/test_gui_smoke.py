@@ -94,9 +94,41 @@ def test_gui_initialization_and_tabs(tmp_path):
         assert app.entry_c2_zero_p.cget('width') == app.entry_c2_target_160g.cget('width')
         assert app.entry_c2_zero_p.cget('width') == app.entry_c2_tol_160g.cget('width')
 
-        # 修改18-第1项: 验证右侧 22 通道 Pass/Fail 矩阵宽度已放大至 26，防止左右截断
-        assert app.c2_channel_matrix.status_labels[(2, 1)].cget("width") == 26
-        assert app.c1_channel_matrix.status_labels[(2, 1)].cget("width") == 26
+        # 修改18/19: 验证右侧 22 通道 Pass/Fail 矩阵宽度已加宽至 38 (支持完整显示 台阶-零位=净值 公式不裁切)
+        assert app.c2_channel_matrix.status_labels[(2, 1)].cget("width") == 38
+        assert app.c1_channel_matrix.status_labels[(2, 1)].cget("width") == 38
+        assert app._format_step_minus_zero(-327.3, -5.0) == "-327.3-(-5.0)=-322.3"
+        assert app._format_step_minus_zero(323.4, 1.2) == "323.4-1.2=322.2"
+
+        # 验证二次 Pass/Fail 独立计数 (与一次完全隔离)
+        assert hasattr(app, "stat_c2_today_pass_var")
+        assert hasattr(app, "stat_c2_today_fail_var")
+        assert hasattr(app, "stat_c2_all_pass_var")
+        assert hasattr(app, "stat_c2_all_fail_var")
+        today_d = app.date_var.get().strip()
+        app.consolidator.upsert_chip_yield_records(
+            [{"chip_code": "0000840048", "status": "Pass", "reason": "-"},
+             {"chip_code": "0000840043", "status": "Fail", "reason": "超限"}],
+            date_str=today_d,
+            lot_id="LOT1_Axis1",
+            centrifuge_id="Centrifuge2",
+        )
+        app.refresh_top_yield()
+        assert app.stat_c2_today_pass_var.get() == "二次当日PASS: 1"
+        assert app.stat_c2_today_fail_var.get() == "二次当日FAIL: 1"
+        assert app.stat_c2_all_pass_var.get() == "二次全部PASS: 1"
+        assert app.stat_c2_all_fail_var.get() == "二次全部FAIL: 1"
+        # 一次统计保持 0，不受二次计数干扰
+        assert app.stat_today_pass_var.get() == "当日PASS: 0"
+        assert app.stat_today_fail_var.get() == "当日FAIL: 0"
+
+        # 验证浏览框与上下按钮严格齐平不凸出 (真实几何宽度差 <= 2px)
+        app.notebook.select(2)  # 切至 Centrifuge2 Tab
+        root.update_idletasks()
+        assert abs(app.f_c2_a1_file.winfo_reqwidth() - app.btn_cap_c2_a1.winfo_reqwidth()) <= 2 or (
+            app.f_c2_a1_file.winfo_reqwidth() <= app.btn_cap_c2_a1.winfo_reqwidth()
+        )
+        assert abs(app.f_c2_a1_file.winfo_width() - app.btn_cap_c2_a1.winfo_width()) <= 2
 
 
         # 8. 验证结构与尺寸需求：

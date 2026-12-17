@@ -443,30 +443,70 @@ class TestCentrifugeProcessor:
         assert abs(res_b4s5["mean_160_pos"] - 100.9) < 1.5
 
     def test_poweron_startup_jump_filtered_for_accurate_zero_baseline(self):
-        """修改19-第3项: 过滤最开始上电不稳定期的大幅跳变，既不误判 Span>100 Fail，又确保 0g 零位均值不受污染"""
+        """修改19-第3项: 过滤最开始上电不稳定期的大幅跳变，并按众数计算 0g 零位 (绝大多数为 -1 时严格返回 -1.0)"""
         rng = np.random.default_rng(20261216)
         proc = CentrifugeProcessor(steady_points_max=0, expected_step_counts=(2,))
 
-        # 构造上电前 80 点存在巨大不稳定跳变 (+340 -> -210 -> +120 -> 衰减) 的真实 80g/160g 波形
+        # 构造上电前 90 点存在巨大不稳定跳变 (+340 -> -210 -> +120 -> 衰减)，随后静止 0g 绝大部分为 -1 (混有少量 -2 / 0 抖动)
         poweron_glitch = np.concatenate([
             np.array([340.0, 290.0, -210.0, -180.0, 140.0, 95.0, -60.0, 45.0] * 6),  # 48 点剧烈上电跳变
-            np.linspace(35.0, -1.5, 42),  # 42 点上电衰减收敛
+            np.linspace(35.0, -1.0, 42),  # 42 点上电衰减收敛
         ])
-        settled_zero = -1.5 + rng.normal(0.0, 0.15, 3500)
-        ramp_80 = np.linspace(-1.5, 48.5, 2500) + rng.normal(0.0, 0.15, 2500)
-        plat_80 = 48.5 + rng.normal(0.0, 0.15, 3000)
-        ramp_160 = np.linspace(48.5, 98.5, 2500) + rng.normal(0.0, 0.15, 2500)
-        plat_160 = 98.5 + rng.normal(0.0, 0.15, 3000)
-        decel = np.linspace(98.5, -1.5, 5000) + rng.normal(0.0, 0.15, 5000)
+        settled_zero = np.full(3500, -1.0)
+        settled_zero[:200] = -2.0  # 即使混有少量 -2 漂移点，众数仍严格为 -1.0
+        ramp_80 = np.linspace(-1.0, 49.0, 2500) + rng.normal(0.0, 0.15, 2500)
+        plat_80 = 49.0 + rng.normal(0.0, 0.15, 3000)
+        ramp_160 = np.linspace(49.0, 99.0, 2500) + rng.normal(0.0, 0.15, 2500)
+        plat_160 = 99.0 + rng.normal(0.0, 0.15, 3000)
+        decel = np.linspace(99.0, -1.0, 5000) + rng.normal(0.0, 0.15, 5000)
         sig = np.round(np.concatenate([poweron_glitch, settled_zero, ramp_80, plat_80, ramp_160, plat_160, decel]))
 
         res = proc.detect_adaptive_plateaus(sig)
         assert res["poweron_trimmed_points"] >= 80, f"应滤除上电不稳定跳变段，实际裁切 {res['poweron_trimmed_points']}"
         assert res["is_fault"] is False, f"上电初始跳变过滤后应正常 Pass，实际异常: {res['fault_reasons']}"
         assert res["num_steps"] == 2
-        assert abs(res["mean_0"] - (-1.5)) < 0.35, f"零位均值应精确等于 -1.5 LSB，实际 {res['mean_0']}"
-        assert abs(res["mean_80_pos"] - 48.5) < 1.5
-        assert abs(res["mean_160_pos"] - 98.5) < 1.5
+        assert res["mean_0"] == -1.0, f"0g 零位应按众数精确等于 -1.0 LSB，实际 {res['mean_0']}"
+        assert abs(res["mean_80_pos"] - 49.0) < 1.5
+        assert abs(res["mean_160_pos"] - 99.0) < 1.5
+
+    def test_zero_baseline_excludes_post_peak_coastdown_tail(self):
+        """根因回归测试: 峰值后降速末端停留在 +7 LSB / -6 LSB (< zero_thresh) 时，严禁混入 0g 基线且按众数精确输出 -1.0"""
+        rng = np.random.default_rng(20261217)
+        proc = CentrifugeProcessor(steady_points_max=0, expected_step_counts=(2,))
+
+        # 正向测试: 起转前静止 0g 绝大部分为 -1 LSB，80g=+49，160g=+98，降速后未完全停转在 +7.0 LSB 持续 4000 点
+        pos_sig = np.round(np.concatenate([
+            np.full(3500, -1.0),
+            np.linspace(-1.0, 49.0, 2000) + rng.normal(0.0, 0.15, 2000),
+            49.0 + rng.normal(0.0, 0.15, 2000),
+            np.linspace(49.0, 98.0, 2000) + rng.normal(0.0, 0.15, 2000),
+            98.0 + rng.normal(0.0, 0.15, 2000),
+            np.linspace(98.0, 7.0, 6000) + rng.normal(0.0, 0.15, 6000),
+            7.0 + rng.normal(0.0, 0.15, 4000),
+        ]))
+        res_pos = proc.detect_adaptive_plateaus(pos_sig)
+        assert res_pos["is_fault"] is False
+        assert res_pos["num_steps"] == 2
+        assert res_pos["mean_0"] == -1.0, (
+            f"0g基线应按起转前众数精确等于 -1.0，严禁被峰值后 +7.0 降速残余段拉偏，实际 {res_pos['mean_0']}"
+        )
+
+        # 负向测试: 起转前静止 0g 绝大部分为 -1 LSB，80g=-48，160g=-97，降速后未完全停转在 -6.0 LSB 持续 4000 点
+        neg_sig = np.round(np.concatenate([
+            np.full(3500, -1.0),
+            np.linspace(-1.0, -48.0, 2000) + rng.normal(0.0, 0.15, 2000),
+            -48.0 + rng.normal(0.0, 0.15, 2000),
+            np.linspace(-48.0, -97.0, 2000) + rng.normal(0.0, 0.15, 2000),
+            -97.0 + rng.normal(0.0, 0.15, 2000),
+            np.linspace(-97.0, -6.0, 6000) + rng.normal(0.0, 0.15, 6000),
+            -6.0 + rng.normal(0.0, 0.15, 4000),
+        ]))
+        res_neg = proc.detect_adaptive_plateaus(neg_sig)
+        assert res_neg["is_fault"] is False
+        assert res_neg["num_steps"] == 2
+        assert res_neg["mean_0"] == -1.0, (
+            f"0g基线应按起转前众数精确等于 -1.0，严禁被峰值后 -6.0 降速残余段拉偏，实际 {res_neg['mean_0']}"
+        )
 
 
 

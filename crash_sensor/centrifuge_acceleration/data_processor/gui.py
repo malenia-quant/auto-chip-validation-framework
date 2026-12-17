@@ -337,14 +337,14 @@ class ChannelMatrixWidget(ttk.LabelFrame):
         self.channel_cells = {}
         self.channel_labels = {}  # 兼容按 ch_str 如 'b1' 查找
 
-        # 修复问题10 & 修改18-第1项: 放大右侧 22 通道矩阵宽度 (width=26)，确保 `10(0*124) 840055 -296.3` 完整显示不裁切
+        # 修复问题10 & 修改18/19: 放大右侧 22 通道矩阵宽度 (width=38)，完整展示 `序号(0*1xx) 芯片后6位 台阶-零位=净值` 不裁切
         for r in range(11):
             tag_l, b_l, s_l, can_l, ch_l = LEFT_CHANNEL_INFO[r]
             lbl_l = tk.Label(
                 grid_box,
                 text=f"{tag_l}",
                 height=1,
-                width=26,
+                width=38,
                 bg=self.COLOR_MAP["idle"][0],
                 fg=self.COLOR_MAP["idle"][1],
                 font=("Consolas", 8, "bold"),
@@ -361,7 +361,7 @@ class ChannelMatrixWidget(ttk.LabelFrame):
                 grid_box,
                 text=f"{tag_r}",
                 height=1,
-                width=26,
+                width=38,
                 bg=self.COLOR_MAP["idle"][0],
                 fg=self.COLOR_MAP["idle"][1],
                 font=("Consolas", 8, "bold"),
@@ -602,12 +602,16 @@ class CentrifugeGUI:
         self.c2_fixed_step_var = tk.DoubleVar(value=160.0)
         self.c2_custom_seq_var = tk.StringVar(value="-160 160")
 
-        # 需求 4: 顶部良率统计看板变量 (当日PASS、当日FAIL、全部PASS、全部FAIL、当日良率)
+        # 需求 4 & 二次独立计数: 顶部良率统计看板变量 (一次与二次分别独立按芯片编号去重计数)
         self.stat_today_pass_var = tk.StringVar(value="当日PASS: 0")
         self.stat_today_fail_var = tk.StringVar(value="当日FAIL: 0")
         self.stat_all_pass_var = tk.StringVar(value="全部PASS: 0")
         self.stat_all_fail_var = tk.StringVar(value="全部FAIL: 0")
         self.stat_today_yield_var = tk.StringVar(value="当日良率: 0.0%")
+        self.stat_c2_today_pass_var = tk.StringVar(value="二次当日PASS: 0")
+        self.stat_c2_today_fail_var = tk.StringVar(value="二次当日FAIL: 0")
+        self.stat_c2_all_pass_var = tk.StringVar(value="二次全部PASS: 0")
+        self.stat_c2_all_fail_var = tk.StringVar(value="二次全部FAIL: 0")
 
         # 系统与门禁参数配置 (需求 7: 整数不带小数)
         self.cfg_physical_range_var = tk.IntVar(value=240)
@@ -746,19 +750,27 @@ class CentrifugeGUI:
 
         ttk.Separator(self.top_frame, orient=tk.VERTICAL).grid(row=0, column=6, sticky=tk.NS, padx=(10, 8), pady=2)
 
-        # 修复问题10: 顶部当日pass等等全部黑色，不要红绿蓝，删除当日良率
+        # 修复问题10 & 二次独立计数: 一次与二次 Pass/Fail 分行独立展示，全部黑色加粗
         f_stats = ttk.Frame(self.top_frame)
-        f_stats.grid(row=0, column=7, sticky=tk.W, padx=4, pady=2)
+        f_stats.grid(row=0, column=7, sticky=tk.W, padx=4, pady=1)
 
-        ttk.Label(f_stats, textvariable=self.stat_today_pass_var, font=FONT_BOLD, foreground="#000000").pack(side=tk.LEFT, padx=(4, 6))
-        ttk.Label(f_stats, textvariable=self.stat_today_fail_var, font=FONT_BOLD, foreground="#000000").pack(side=tk.LEFT, padx=6)
-        ttk.Separator(f_stats, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
+        # 第一行: 一次离心机统计
+        ttk.Label(f_stats, text="[一次]", font=FONT_BOLD, foreground="#000000").grid(row=0, column=0, sticky=tk.W, padx=(2, 6))
+        ttk.Label(f_stats, textvariable=self.stat_today_pass_var, font=FONT_BOLD, foreground="#000000").grid(row=0, column=1, sticky=tk.W, padx=(2, 8))
+        ttk.Label(f_stats, textvariable=self.stat_today_fail_var, font=FONT_BOLD, foreground="#000000").grid(row=0, column=2, sticky=tk.W, padx=(2, 8))
+        ttk.Separator(f_stats, orient=tk.VERTICAL).grid(row=0, column=3, rowspan=2, sticky=tk.NS, padx=6)
+        ttk.Label(f_stats, textvariable=self.stat_all_pass_var, font=FONT_BOLD, foreground="#000000").grid(row=0, column=4, sticky=tk.W, padx=(2, 8))
+        ttk.Label(f_stats, textvariable=self.stat_all_fail_var, font=FONT_BOLD, foreground="#000000").grid(row=0, column=5, sticky=tk.W, padx=(2, 6))
 
-        ttk.Label(f_stats, textvariable=self.stat_all_pass_var, font=FONT_BOLD, foreground="#000000").pack(side=tk.LEFT, padx=6)
-        ttk.Label(f_stats, textvariable=self.stat_all_fail_var, font=FONT_BOLD, foreground="#000000").pack(side=tk.LEFT, padx=6)
+        # 第二行: 二次离心机独立统计 (与一次完全隔离，单独按芯片编号去重计数)
+        ttk.Label(f_stats, text="[二次]", font=FONT_BOLD, foreground="#000000").grid(row=1, column=0, sticky=tk.W, padx=(2, 6))
+        ttk.Label(f_stats, textvariable=self.stat_c2_today_pass_var, font=FONT_BOLD, foreground="#000000").grid(row=1, column=1, sticky=tk.W, padx=(2, 8))
+        ttk.Label(f_stats, textvariable=self.stat_c2_today_fail_var, font=FONT_BOLD, foreground="#000000").grid(row=1, column=2, sticky=tk.W, padx=(2, 8))
+        ttk.Label(f_stats, textvariable=self.stat_c2_all_pass_var, font=FONT_BOLD, foreground="#000000").grid(row=1, column=4, sticky=tk.W, padx=(2, 8))
+        ttk.Label(f_stats, textvariable=self.stat_c2_all_fail_var, font=FONT_BOLD, foreground="#000000").grid(row=1, column=5, sticky=tk.W, padx=(2, 6))
 
     def refresh_top_yield(self):
-        """需求 4 & 修改18-第2项: 优先按芯片编号去重总表 (Chip_Yield_Master.csv) 统计当日/全部 Pass/Fail，避免首测Fail复测Pass重复计数"""
+        """需求 4 & 修改18-第2项 & 二次独立计数: 一次与二次分别按各自 Chip_Yield_Master.csv 按芯片编号去重统计 Pass/Fail"""
         try:
             date_str = self.date_var.get().strip()
             master_stats = self.consolidator.load_chip_yield_stats(date_str=date_str, centrifuge_id="Centrifuge1")
@@ -803,6 +815,17 @@ class CentrifugeGUI:
             self.stat_all_pass_var.set(f"全部PASS: {all_pass}")
             self.stat_all_fail_var.set(f"全部FAIL: {all_fail}")
             self.stat_today_yield_var.set(f"当日良率: {t_yield:.1f}%")
+
+            # 二次离心机独立统计 (Centrifuge2/Data_Consolidation/Chip_Yield_Master.csv)
+            c2_stats = self.consolidator.load_chip_yield_stats(date_str=date_str, centrifuge_id="Centrifuge2")
+            c2_tp = int(c2_stats.get("today_pass", 0)) if c2_stats.get("has_master") else 0
+            c2_tf = int(c2_stats.get("today_fail", 0)) if c2_stats.get("has_master") else 0
+            c2_ap = int(c2_stats.get("all_pass", 0)) if c2_stats.get("has_master") else 0
+            c2_af = int(c2_stats.get("all_fail", 0)) if c2_stats.get("has_master") else 0
+            self.stat_c2_today_pass_var.set(f"二次当日PASS: {c2_tp}")
+            self.stat_c2_today_fail_var.set(f"二次当日FAIL: {c2_tf}")
+            self.stat_c2_all_pass_var.set(f"二次全部PASS: {c2_ap}")
+            self.stat_c2_all_fail_var.set(f"二次全部FAIL: {c2_af}")
         except Exception as e:
             self.log(f"[良率刷新异常] {str(e)}")
 
@@ -911,22 +934,22 @@ class CentrifugeGUI:
         grid_f = ttk.Frame(f_left)
         grid_f.pack(anchor=tk.W, padx=6, pady=1)
 
-        # 修复问题10: 四个页面按钮列宽与指示灯列宽完全统一定义
+        # 列 1 严格锁定为 width=36 按钮实际宽度 (不设多余 minsize)，列 2 weight=1 吸收 columnspan=2 余量，确保浏览框与上下按钮 100% 齐平不凸出
         grid_f.columnconfigure(0, weight=0, minsize=22)
-        grid_f.columnconfigure(1, weight=0, minsize=290)
-        grid_f.columnconfigure(2, weight=0, minsize=95)
+        grid_f.columnconfigure(1, weight=0)
+        grid_f.columnconfigure(2, weight=1, minsize=95)
 
         # ① Axis1 数据采集
         ttk.Label(grid_f, text="①", width=3, anchor=tk.CENTER).grid(row=0, column=0, sticky=tk.W, padx=(0, 3), pady=1)
         self.btn_cap_c1_a1 = ttk.Button(grid_f, text=self._t("c1_step1_btn"), command=lambda: self._start_live_capture("c1_axis1"), style="Pipeline.TButton", width=36)
-        self.btn_cap_c1_a1.grid(row=0, column=1, sticky="w", padx=2, pady=1)
+        self.btn_cap_c1_a1.grid(row=0, column=1, sticky="ew", padx=2, pady=1)
         self.step_c1_cap1_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c1_cap1_ind.grid(row=0, column=2, sticky=tk.W, padx=(6, 2), pady=1)
 
-        # Axis1 文件框 浏览 (修复问题15-第4项: sticky="ew" 与上方按钮完全齐平)
+        # Axis1 文件框 浏览 (width=10 + sticky="ew" 与上下 width=36 按钮左右边完全齐平)
         f_c1_a1_file = ttk.Frame(grid_f)
         f_c1_a1_file.grid(row=1, column=1, sticky="ew", padx=2, pady=1)
-        ttk.Entry(f_c1_a1_file, textvariable=self.c1_axis1_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Entry(f_c1_a1_file, textvariable=self.c1_axis1_path_var, width=10).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c1_a1_file, text=self._t("btn_browse"), command=self._c1_select_axis1, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
 
         # 修改16-第2项: 数据解析上方新增 ID Check 按钮 (仅检查器件ID，不检查台阶，ID有器件则正常)
@@ -938,28 +961,28 @@ class CentrifugeGUI:
             style="Pipeline.TButton",
             width=36,
         )
-        self.btn_c1_idcheck_a1.grid(row=2, column=1, sticky="w", padx=2, pady=1)
+        self.btn_c1_idcheck_a1.grid(row=2, column=1, sticky="ew", padx=2, pady=1)
         self.step_c1_id1_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c1_id1_ind.grid(row=2, column=2, sticky=tk.W, padx=(6, 2), pady=1)
 
         # ② Axis1 数据解析
         ttk.Label(grid_f, text="②", width=3, anchor=tk.CENTER).grid(row=3, column=0, sticky=tk.W, padx=(0, 3), pady=1)
         self.btn_c1_run_a1 = ttk.Button(grid_f, text=self._t("c1_step2"), command=self._c1_run_axis1, style="Pipeline.TButton", width=36)
-        self.btn_c1_run_a1.grid(row=3, column=1, sticky="w", padx=2, pady=1)
+        self.btn_c1_run_a1.grid(row=3, column=1, sticky="ew", padx=2, pady=1)
         self.step_c1_run1_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c1_run1_ind.grid(row=3, column=2, sticky=tk.W, padx=(6, 2), pady=1)
 
         # ③ Axis2 数据采集
         ttk.Label(grid_f, text="③", width=3, anchor=tk.CENTER).grid(row=4, column=0, sticky=tk.W, padx=(0, 3), pady=1)
         self.btn_cap_c1_a2 = ttk.Button(grid_f, text=self._t("c1_step3_btn"), command=lambda: self._start_live_capture("c1_axis2"), style="Pipeline.TButton", width=36)
-        self.btn_cap_c1_a2.grid(row=4, column=1, sticky="w", padx=2, pady=1)
+        self.btn_cap_c1_a2.grid(row=4, column=1, sticky="ew", padx=2, pady=1)
         self.step_c1_cap2_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c1_cap2_ind.grid(row=4, column=2, sticky=tk.W, padx=(6, 2), pady=1)
 
         # Axis2 文件框 浏览 (sticky="ew" 与上方按钮完全对齐)
         f_c1_a2_file = ttk.Frame(grid_f)
         f_c1_a2_file.grid(row=5, column=1, sticky="ew", padx=2, pady=1)
-        ttk.Entry(f_c1_a2_file, textvariable=self.c1_axis2_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Entry(f_c1_a2_file, textvariable=self.c1_axis2_path_var, width=10).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c1_a2_file, text=self._t("btn_browse"), command=self._c1_select_axis2, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
 
         # 修改16-第2项: Axis2 数据解析上方新增 ID Check 按钮
@@ -971,14 +994,14 @@ class CentrifugeGUI:
             style="Pipeline.TButton",
             width=36,
         )
-        self.btn_c1_idcheck_a2.grid(row=6, column=1, sticky="w", padx=2, pady=1)
+        self.btn_c1_idcheck_a2.grid(row=6, column=1, sticky="ew", padx=2, pady=1)
         self.step_c1_id2_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c1_id2_ind.grid(row=6, column=2, sticky=tk.W, padx=(6, 2), pady=1)
 
         # ④ Axis2 数据解析
         ttk.Label(grid_f, text="④", width=3, anchor=tk.CENTER).grid(row=7, column=0, sticky=tk.W, padx=(0, 3), pady=1)
         self.btn_c1_run_a2 = ttk.Button(grid_f, text=self._t("c1_step4"), command=self._c1_run_axis2, style="Pipeline.TButton", width=36)
-        self.btn_c1_run_a2.grid(row=7, column=1, sticky="w", padx=2, pady=1)
+        self.btn_c1_run_a2.grid(row=7, column=1, sticky="ew", padx=2, pady=1)
         self.step_c1_run2_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c1_run2_ind.grid(row=7, column=2, sticky=tk.W, padx=(6, 2), pady=1)
 
@@ -999,25 +1022,25 @@ class CentrifugeGUI:
         f_c1_p2_a1 = ttk.Frame(grid_f)
         f_c1_p2_a1.grid(row=9, column=1, sticky="ew", padx=2, pady=1)
         ttk.Label(f_c1_p2_a1, text="P2_A1:", width=6, font=FONT_BTN).pack(side=tk.LEFT)
-        ttk.Entry(f_c1_p2_a1, textvariable=self.c1_proc2_axis1_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Entry(f_c1_p2_a1, textvariable=self.c1_proc2_axis1_path_var, width=10).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c1_p2_a1, text=self._t("btn_browse"), command=self._c1_select_proc2_axis1, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
 
         f_c1_p2_a2 = ttk.Frame(grid_f)
         f_c1_p2_a2.grid(row=10, column=1, sticky="ew", padx=2, pady=1)
         ttk.Label(f_c1_p2_a2, text="P2_A2:", width=6, font=FONT_BTN).pack(side=tk.LEFT)
-        ttk.Entry(f_c1_p2_a2, textvariable=self.c1_proc2_axis2_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Entry(f_c1_p2_a2, textvariable=self.c1_proc2_axis2_path_var, width=10).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c1_p2_a2, text=self._t("btn_browse"), command=self._c1_select_proc2_axis2, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
 
         # ⑤ 双轴合流标定 (基于 ProcessedData2_Axis1 + ProcessedData2_Axis2)
         ttk.Label(grid_f, text="⑤", width=3, anchor=tk.CENTER).grid(row=11, column=0, sticky=tk.W, padx=(0, 3), pady=1)
         self.btn_c1_run_cal = ttk.Button(grid_f, text=self._t("c1_step5"), command=self._c1_run_consolidation, style="Pipeline.TButton", width=36)
-        self.btn_c1_run_cal.grid(row=11, column=1, sticky="w", padx=2, pady=1)
+        self.btn_c1_run_cal.grid(row=11, column=1, sticky="ew", padx=2, pady=1)
         self.step_c1_cal_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c1_cal_ind.grid(row=11, column=2, sticky=tk.W, padx=(6, 2), pady=1)
 
         # 重置按钮 (完全统一长宽)
         self.btn_c1_clear = ttk.Button(grid_f, text=self._t("btn_reset"), command=self._c1_clear_paths, style="Pipeline.TButton", width=36)
-        self.btn_c1_clear.grid(row=12, column=1, sticky="w", padx=2, pady=(2, 1))
+        self.btn_c1_clear.grid(row=12, column=1, sticky="ew", padx=2, pady=(2, 1))
 
     # =========================================================================
     # TAB 2: 第一次离心机补测 (左右两栏并列：左侧补测处理，右侧22通道矩阵)
@@ -1036,17 +1059,17 @@ class CentrifugeGUI:
         grid_f = ttk.Frame(f_left)
         grid_f.pack(anchor=tk.W, padx=6, pady=(4, 4))
 
-        # 修复问题10: 四个页面按钮列宽与指示灯列宽完全统一定义
+        # 列 1 严格锁定为 width=36 按钮实际宽度，列 2 weight=1 吸收说明行余量，确保浏览框与上下按钮齐平不凸出
         grid_f.columnconfigure(0, weight=0, minsize=24)
-        grid_f.columnconfigure(1, weight=0, minsize=320)
-        grid_f.columnconfigure(2, weight=0, minsize=100)
+        grid_f.columnconfigure(1, weight=0)
+        grid_f.columnconfigure(2, weight=1, minsize=100)
 
         # ① 待复测清单 (CSV)
         ttk.Label(grid_f, text="①", width=3, anchor=tk.CENTER).grid(row=0, column=0, sticky=tk.W, padx=(0, 4), pady=3)
         f_c1_rw_file = ttk.Frame(grid_f)
         self.f_c1_rw_file = f_c1_rw_file
         f_c1_rw_file.grid(row=0, column=1, sticky="ew", padx=2, pady=3)
-        ttk.Entry(f_c1_rw_file, textvariable=self.c1_rework_list_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Entry(f_c1_rw_file, textvariable=self.c1_rework_list_path_var, width=10).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c1_rw_file, text=self._t("btn_browse"), command=self._c1_select_rework_list, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
         self.step_c1_rw_1_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c1_rw_1_ind.grid(row=0, column=2, sticky=tk.W, padx=(8, 2), pady=3)
@@ -1063,26 +1086,26 @@ class CentrifugeGUI:
         # ② 补测 CAN 数据采集
         ttk.Label(grid_f, text="②", width=3, anchor=tk.CENTER).grid(row=2, column=0, sticky=tk.W, padx=(0, 4), pady=3)
         self.btn_cap_c1_rw = ttk.Button(grid_f, text=self._t("c1_rw_step2_btn"), command=lambda: self._start_live_capture("c1_rework"), style="Pipeline.TButton", width=36)
-        self.btn_cap_c1_rw.grid(row=2, column=1, sticky="w", padx=2, pady=3)
+        self.btn_cap_c1_rw.grid(row=2, column=1, sticky="ew", padx=2, pady=3)
         self.step_c1_rw_2_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c1_rw_2_ind.grid(row=2, column=2, sticky=tk.W, padx=(8, 2), pady=3)
 
         # 补测 CAN 文件框 浏览
         f_c1_rw_can = ttk.Frame(grid_f)
         f_c1_rw_can.grid(row=3, column=1, sticky="ew", padx=2, pady=2)
-        ttk.Entry(f_c1_rw_can, textvariable=self.c1_rework_can_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Entry(f_c1_rw_can, textvariable=self.c1_rework_can_path_var, width=10).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c1_rw_can, text=self._t("btn_browse"), command=self._c1_select_rework_can, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
 
         # ③ 执行补测数据缝合
         ttk.Label(grid_f, text="③", width=3, anchor=tk.CENTER).grid(row=4, column=0, sticky=tk.W, padx=(0, 4), pady=3)
         self.btn_c1_run_rw = ttk.Button(grid_f, text=self._t("c1_rw_step3"), command=self._c1_run_rework, style="Pipeline.TButton", width=36)
-        self.btn_c1_run_rw.grid(row=4, column=1, sticky="w", padx=2, pady=3)
+        self.btn_c1_run_rw.grid(row=4, column=1, sticky="ew", padx=2, pady=3)
         self.step_c1_rw_3_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c1_rw_3_ind.grid(row=4, column=2, sticky=tk.W, padx=(8, 2), pady=3)
 
         # 重置按钮 (完全统一长宽)
         self.btn_c1_rw_clear = ttk.Button(grid_f, text=self._t("btn_reset"), command=self._c1_clear_rework_paths, style="Pipeline.TButton", width=36)
-        self.btn_c1_rw_clear.grid(row=5, column=1, sticky="w", padx=2, pady=(8, 2))
+        self.btn_c1_rw_clear.grid(row=5, column=1, sticky="ew", padx=2, pady=(8, 2))
 
     # =========================================================================
     # TAB 3: 第二次离心机性能测试 (左右两栏并列：左侧数据采集处理，右侧22通道矩阵)
@@ -1104,22 +1127,23 @@ class CentrifugeGUI:
         grid_f = ttk.Frame(f_left)
         grid_f.pack(anchor=tk.W, padx=6, pady=1)
 
-        # 修复问题10 & 修改16: 紧凑布局同步到 Centrifuge2，按钮变小并上移底部 Console
+        # 列 1 严格锁定为 width=36 按钮实际宽度，列 2 weight=1 吸收 f_param 跨列余量，彻底消除浏览框凸出
         grid_f.columnconfigure(0, weight=0, minsize=22)
-        grid_f.columnconfigure(1, weight=0, minsize=290)
-        grid_f.columnconfigure(2, weight=0, minsize=95)
+        grid_f.columnconfigure(1, weight=0)
+        grid_f.columnconfigure(2, weight=1, minsize=95)
 
         # ① Axis1 验证数据采集 (160g)
         ttk.Label(grid_f, text="①", width=3, anchor=tk.CENTER).grid(row=0, column=0, sticky=tk.W, padx=(0, 3), pady=1)
         self.btn_cap_c2_a1 = ttk.Button(grid_f, text=self._t("c2_step1_btn"), command=lambda: self._start_live_capture("c2_axis1"), style="Pipeline.TButton", width=36)
-        self.btn_cap_c2_a1.grid(row=0, column=1, sticky="w", padx=2, pady=1)
+        self.btn_cap_c2_a1.grid(row=0, column=1, sticky="ew", padx=2, pady=1)
         self.step_c2_cap1_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c2_cap1_ind.grid(row=0, column=2, sticky=tk.W, padx=(6, 2), pady=1)
 
-        # Axis1 文件框 浏览
+        # Axis1 文件框 浏览 (width=10 + sticky="ew" 与上下 width=36 按钮左右边完全齐平)
         f_c2_a1_file = ttk.Frame(grid_f)
+        self.f_c2_a1_file = f_c2_a1_file
         f_c2_a1_file.grid(row=1, column=1, sticky="ew", padx=2, pady=1)
-        ttk.Entry(f_c2_a1_file, textvariable=self.c2_axis1_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Entry(f_c2_a1_file, textvariable=self.c2_axis1_path_var, width=10).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c2_a1_file, text=self._t("btn_browse"), command=self._c2_select_axis1, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
 
         # 修改16-第2项: Axis1 数据解析上方新增 ID Check 按钮
@@ -1131,7 +1155,7 @@ class CentrifugeGUI:
             style="Pipeline.TButton",
             width=36,
         )
-        self.btn_c2_idcheck_a1.grid(row=2, column=1, sticky="w", padx=2, pady=1)
+        self.btn_c2_idcheck_a1.grid(row=2, column=1, sticky="ew", padx=2, pady=1)
         self.step_c2_id1_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c2_id1_ind.grid(row=2, column=2, sticky=tk.W, padx=(6, 2), pady=1)
 
@@ -1144,21 +1168,22 @@ class CentrifugeGUI:
             style="Pipeline.TButton",
             width=36,
         )
-        self.btn_c2_run_a1.grid(row=3, column=1, sticky="w", padx=2, pady=1)
+        self.btn_c2_run_a1.grid(row=3, column=1, sticky="ew", padx=2, pady=1)
         self.step_c2_run1_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c2_run1_ind.grid(row=3, column=2, sticky=tk.W, padx=(6, 2), pady=1)
 
         # ③ Axis2 验证数据采集 (160g)
         ttk.Label(grid_f, text="③", width=3, anchor=tk.CENTER).grid(row=4, column=0, sticky=tk.W, padx=(0, 3), pady=1)
         self.btn_cap_c2_a2 = ttk.Button(grid_f, text=self._t("c2_step2_btn"), command=lambda: self._start_live_capture("c2_axis2"), style="Pipeline.TButton", width=36)
-        self.btn_cap_c2_a2.grid(row=4, column=1, sticky="w", padx=2, pady=1)
+        self.btn_cap_c2_a2.grid(row=4, column=1, sticky="ew", padx=2, pady=1)
         self.step_c2_cap2_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c2_cap2_ind.grid(row=4, column=2, sticky=tk.W, padx=(6, 2), pady=1)
 
         # Axis2 文件框 浏览
         f_c2_a2_file = ttk.Frame(grid_f)
+        self.f_c2_a2_file = f_c2_a2_file
         f_c2_a2_file.grid(row=5, column=1, sticky="ew", padx=2, pady=1)
-        ttk.Entry(f_c2_a2_file, textvariable=self.c2_axis2_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Entry(f_c2_a2_file, textvariable=self.c2_axis2_path_var, width=10).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c2_a2_file, text=self._t("btn_browse"), command=self._c2_select_axis2, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
 
         # 修改16-第2项: Axis2 数据解析上方新增 ID Check 按钮
@@ -1170,7 +1195,7 @@ class CentrifugeGUI:
             style="Pipeline.TButton",
             width=36,
         )
-        self.btn_c2_idcheck_a2.grid(row=6, column=1, sticky="w", padx=2, pady=1)
+        self.btn_c2_idcheck_a2.grid(row=6, column=1, sticky="ew", padx=2, pady=1)
         self.step_c2_id2_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c2_id2_ind.grid(row=6, column=2, sticky=tk.W, padx=(6, 2), pady=1)
 
@@ -1183,7 +1208,7 @@ class CentrifugeGUI:
             style="Pipeline.TButton",
             width=36,
         )
-        self.btn_c2_run_a2.grid(row=7, column=1, sticky="w", padx=2, pady=1)
+        self.btn_c2_run_a2.grid(row=7, column=1, sticky="ew", padx=2, pady=1)
         self.step_c2_run2_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c2_run2_ind.grid(row=7, column=2, sticky=tk.W, padx=(6, 2), pady=1)
 
@@ -1236,20 +1261,20 @@ class CentrifugeGUI:
         # ⑤ 执行双轴验证处理 (160g)
         ttk.Label(grid_f, text="⑤", width=3, anchor=tk.CENTER).grid(row=9, column=0, sticky=tk.W, padx=(0, 3), pady=1)
         self.btn_c2_run = ttk.Button(grid_f, text=self._t("c2_step3"), command=self._c2_run_processing, style="Pipeline.TButton", width=36)
-        self.btn_c2_run.grid(row=9, column=1, sticky="w", padx=2, pady=1)
+        self.btn_c2_run.grid(row=9, column=1, sticky="ew", padx=2, pady=1)
         self.step_c2_proc_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c2_proc_ind.grid(row=9, column=2, sticky=tk.W, padx=(6, 2), pady=1)
 
         # ⑥ 导出整合测试报表
         ttk.Label(grid_f, text="⑥", width=3, anchor=tk.CENTER).grid(row=10, column=0, sticky=tk.W, padx=(0, 3), pady=1)
         self.btn_c2_export = ttk.Button(grid_f, text=self._t("c2_step4"), command=self._c2_export_integration, style="Pipeline.TButton", width=36)
-        self.btn_c2_export.grid(row=10, column=1, sticky="w", padx=2, pady=1)
+        self.btn_c2_export.grid(row=10, column=1, sticky="ew", padx=2, pady=1)
         self.step_c2_exp_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c2_exp_ind.grid(row=10, column=2, sticky=tk.W, padx=(6, 2), pady=1)
 
         # 重置按钮 (完全统一长宽)
         self.btn_c2_clear = ttk.Button(grid_f, text=self._t("btn_reset"), command=self._c2_clear_paths, style="Pipeline.TButton", width=36)
-        self.btn_c2_clear.grid(row=11, column=1, sticky="w", padx=2, pady=(2, 1))
+        self.btn_c2_clear.grid(row=11, column=1, sticky="ew", padx=2, pady=(2, 1))
 
     def _on_c2_mode_selected(self, event=None):
         val = self.c2_step_mode_display_var.get()
@@ -1275,17 +1300,17 @@ class CentrifugeGUI:
         grid_f = ttk.Frame(f_left)
         grid_f.pack(anchor=tk.W, padx=6, pady=(4, 4))
 
-        # 修复问题10: 四个页面按钮列宽与指示灯列宽完全统一定义
+        # 列 1 严格锁定为 width=36 按钮实际宽度，列 2 weight=1 吸收说明行余量，确保浏览框与上下按钮齐平不凸出
         grid_f.columnconfigure(0, weight=0, minsize=24)
-        grid_f.columnconfigure(1, weight=0, minsize=320)
-        grid_f.columnconfigure(2, weight=0, minsize=100)
+        grid_f.columnconfigure(1, weight=0)
+        grid_f.columnconfigure(2, weight=1, minsize=100)
 
         # ① C2 待复测清单 (CSV)
         ttk.Label(grid_f, text="①", width=3, anchor=tk.CENTER).grid(row=0, column=0, sticky=tk.W, padx=(0, 4), pady=3)
         f_c2_rw_file = ttk.Frame(grid_f)
         self.f_c2_rw_file = f_c2_rw_file
         f_c2_rw_file.grid(row=0, column=1, sticky="ew", padx=2, pady=3)
-        ttk.Entry(f_c2_rw_file, textvariable=self.c2_rework_list_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Entry(f_c2_rw_file, textvariable=self.c2_rework_list_path_var, width=10).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c2_rw_file, text=self._t("btn_browse"), command=self._c2_select_rework_list, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
         self.step_c2_rw_1_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c2_rw_1_ind.grid(row=0, column=2, sticky=tk.W, padx=(8, 2), pady=3)
@@ -1302,26 +1327,26 @@ class CentrifugeGUI:
         # ② C2 补测 CAN 数据采集 (统一 width=36)
         ttk.Label(grid_f, text="②", width=3, anchor=tk.CENTER).grid(row=2, column=0, sticky=tk.W, padx=(0, 4), pady=3)
         self.btn_cap_c2_rw = ttk.Button(grid_f, text=self._t("c2_rw_step2_btn"), command=lambda: self._start_live_capture("c2_rework"), style="Pipeline.TButton", width=36)
-        self.btn_cap_c2_rw.grid(row=2, column=1, sticky="w", padx=2, pady=3)
+        self.btn_cap_c2_rw.grid(row=2, column=1, sticky="ew", padx=2, pady=3)
         self.step_c2_rw_2_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c2_rw_2_ind.grid(row=2, column=2, sticky=tk.W, padx=(8, 2), pady=3)
 
         # C2 补测 CAN 文件框 浏览
         f_c2_rw_can = ttk.Frame(grid_f)
         f_c2_rw_can.grid(row=3, column=1, sticky="ew", padx=2, pady=2)
-        ttk.Entry(f_c2_rw_can, textvariable=self.c2_rework_can_path_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Entry(f_c2_rw_can, textvariable=self.c2_rework_can_path_var, width=10).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         ttk.Button(f_c2_rw_can, text=self._t("btn_browse"), command=self._c2_select_rework_can, style="Pipeline.TButton", width=8).pack(side=tk.RIGHT)
 
         # ③ 执行补测数据缝合与校验闭环归档 (统一 width=36)
         ttk.Label(grid_f, text="③", width=3, anchor=tk.CENTER).grid(row=4, column=0, sticky=tk.W, padx=(0, 4), pady=3)
         self.btn_c2_run_rw = ttk.Button(grid_f, text=self._t("c2_rw_step3"), command=self._c2_run_rework, style="Pipeline.TButton", width=36)
-        self.btn_c2_run_rw.grid(row=4, column=1, sticky="w", padx=2, pady=3)
+        self.btn_c2_run_rw.grid(row=4, column=1, sticky="ew", padx=2, pady=3)
         self.step_c2_rw_3_ind = StepIndicator(grid_f, initial_text=self._t("step_pending"))
         self.step_c2_rw_3_ind.grid(row=4, column=2, sticky=tk.W, padx=(8, 2), pady=3)
 
         # 重置按钮 (完全统一长宽)
         self.btn_c2_rw_clear = ttk.Button(grid_f, text=self._t("btn_reset"), command=self._c2_clear_rework_paths, style="Pipeline.TButton", width=36)
-        self.btn_c2_rw_clear.grid(row=5, column=1, sticky="w", padx=2, pady=(8, 2))
+        self.btn_c2_rw_clear.grid(row=5, column=1, sticky="ew", padx=2, pady=(8, 2))
 
     # =========================================================================
     # TAB 5: 系统与门禁参数配置 (需求 6: 删去稳态采样提取策略；需求 7: 统一字体与整数显示)
@@ -2081,22 +2106,24 @@ class CentrifugeGUI:
                     pres = a_info.get("plateau_res", {})
                     nz = pres.get("nonzero_plateaus", [])
                     peak_m = a_info.get("peak_mean")
+                    mean_0 = pres.get("mean_0")
                     has_step = (len(nz) >= 1) and (peak_m is not None)
                     single_pass = bool(a_info.get("single_axis_pass", False))
                     fail_reason = a_info.get("single_axis_fail_reason", "")
                     if s_idx in parsed["slots"] and peak_m is not None:
                         parsed["slots"][s_idx]["mean_acceleration"] = peak_m
 
+                    formula_disp = self._format_step_minus_zero(peak_m, mean_0)
                     dev_c = (sdata.get("device_code_11") or "") if sdata.get("is_valid") else (f"CH_B{b_id}S{s_id}" if ser else "")
                     if not sdata.get("is_valid") and not ser:
                         empty_cnt += 1
                         axis_matrix_slots[s_idx] = {"state": "missing", "dev_code": "", "val": "空载"}
                     elif single_pass:
                         pass_cnt += 1
-                        axis_matrix_slots[s_idx] = {"state": "pass", "dev_code": dev_c, "val": peak_m, "num_steps": len(nz)}
+                        axis_matrix_slots[s_idx] = {"state": "pass", "dev_code": dev_c, "val": formula_disp if formula_disp is not None else peak_m, "num_steps": len(nz)}
                     else:
                         fail_cnt += 1
-                        short_tag = "无台阶" if not has_step else ("超限" if "峰值平台均值超限" in str(fail_reason) else "异常")
+                        short_tag = "无台阶" if not has_step else (formula_disp if formula_disp is not None else ("超限" if "峰值平台均值超限" in str(fail_reason) else "异常"))
                         axis_matrix_slots[s_idx] = {"state": "fail", "dev_code": dev_c, "val": short_tag, "num_steps": len(nz)}
                         self.log(f" [!] Axis1 单轴解析 Fail (Slot {s_idx}, {dev_c or f'B{b_id}S{s_id}'}): {fail_reason or '未检测到有效加速度台阶'}")
 
@@ -2231,22 +2258,24 @@ class CentrifugeGUI:
                     pres = a_info.get("plateau_res", {})
                     nz = pres.get("nonzero_plateaus", [])
                     peak_m = a_info.get("peak_mean")
+                    mean_0 = pres.get("mean_0")
                     has_step = (len(nz) >= 1) and (peak_m is not None)
                     single_pass = bool(a_info.get("single_axis_pass", False))
                     fail_reason = a_info.get("single_axis_fail_reason", "")
                     if s_idx in parsed["slots"] and peak_m is not None:
                         parsed["slots"][s_idx]["mean_acceleration"] = peak_m
 
+                    formula_disp = self._format_step_minus_zero(peak_m, mean_0)
                     dev_c = (sdata.get("device_code_11") or "") if sdata.get("is_valid") else (f"CH_B{b_id}S{s_id}" if ser else "")
                     if not sdata.get("is_valid") and not ser:
                         empty_cnt += 1
                         axis_matrix_slots[s_idx] = {"state": "missing", "dev_code": "", "val": "空载"}
                     elif single_pass:
                         pass_cnt += 1
-                        axis_matrix_slots[s_idx] = {"state": "pass", "dev_code": dev_c, "val": peak_m, "num_steps": len(nz)}
+                        axis_matrix_slots[s_idx] = {"state": "pass", "dev_code": dev_c, "val": formula_disp if formula_disp is not None else peak_m, "num_steps": len(nz)}
                     else:
                         fail_cnt += 1
-                        short_tag = "无台阶" if not has_step else ("超限" if "峰值平台均值超限" in str(fail_reason) else "异常")
+                        short_tag = "无台阶" if not has_step else (formula_disp if formula_disp is not None else ("超限" if "峰值平台均值超限" in str(fail_reason) else "异常"))
                         axis_matrix_slots[s_idx] = {"state": "fail", "dev_code": dev_c, "val": short_tag, "num_steps": len(nz)}
                         self.log(f" [!] Axis2 单轴解析 Fail (Slot {s_idx}, {dev_c or f'B{b_id}S{s_id}'}): {fail_reason or '未检测到有效加速度台阶'}")
 
@@ -2457,16 +2486,13 @@ class CentrifugeGUI:
                             try:
                                 with open(template_file, "r", encoding="utf-8", newline="") as f_in:
                                     content = f_in.read()
-                                all_reg_addrs = ("5b", "5a", "58", "57", "55", "54") + tuple(
-                                    CalibrationProcessor.DEFAULT_EXTRA_REGISTERS.keys()
-                                )
+                                # 合流标定阶段仅写入 6 字节标定寄存器 (5B/5A/58/57/55/54)，不污染其它寄存器；
+                                # 剩余附加寄存器 (二次 3D=D1 / 三次 3D=F1 及 64..69) 统一在“批量修改寄存器TXT”功能中修改
                                 reg_updates = {
                                     addr: item.get(f"Reg_{addr}")
-                                    for addr in all_reg_addrs
+                                    for addr in ("5b", "5a", "58", "57", "55", "54")
                                     if item.get(f"Reg_{addr}") and item.get(f"Reg_{addr}") != "-"
                                 }
-                                for k_def, v_def in CalibrationProcessor.DEFAULT_EXTRA_REGISTERS.items():
-                                    reg_updates.setdefault(k_def, v_def)
                                 patched_txt, patch_cnt, _ = self.cal_processor.patch_register_txt_content(content, reg_updates)
                                 if patch_cnt > 0:
                                     new_content = patched_txt
@@ -2767,6 +2793,7 @@ class CentrifugeGUI:
 
                     resolved_codes.append(code)
                     chip_yield_updates.append({"chip_code": code, "status": "Pass", "reason": "-"})
+                    formula_rw = self._format_step_minus_zero(corr_val, mean_0)
                     resolved_details.append({
                         "工位": s_idx,
                         "供电板编号": b_id,
@@ -2776,6 +2803,7 @@ class CentrifugeGUI:
                         "完整32位Hex_UID": item.get("uid_32", "-"),
                         "Axis1_均值": f"{ax1_v:.2f}",
                         "Axis2_均值": f"{ax2_v:.2f}",
+                        "实测扣零位公式": formula_rw or f"{corr_val:.2f}",
                         "Span": f"{span:.2f}",
                         "ADJ_HEX": adj_hex,
                         "状态": "Passed",
@@ -2821,8 +2849,8 @@ class CentrifugeGUI:
                     b_id = int(item.get("供电板编号", 0))
                     s_id = int(item.get("通道编号", 0))
                     dev_c = item.get("芯片编号_HEX", "")
-                    span_v = item.get("Span")
-                    self.c1_rw_channel_matrix.set_channel_status(b_id, s_id, "pass", dev_code=dev_c, val=span_v)
+                    disp_v = item.get("实测扣零位公式") or item.get("Span")
+                    self.c1_rw_channel_matrix.set_channel_status(b_id, s_id, "pass", dev_code=dev_c, val=disp_v)
 
         self.refresh_top_yield()
 
@@ -2837,6 +2865,18 @@ class CentrifugeGUI:
     # =========================================================================
     # Centrifuge 2 业务链路与指示灯状态联动 (修改16: 二次烧录开启SOC，仅测 160g 单台阶 + 一次测试数据处理)
     # =========================================================================
+    @staticmethod
+    def _format_step_minus_zero(peak_val: Optional[float], zero_val: Optional[float]) -> Optional[str]:
+        """格式化 '台阶-零位=净值' 公式，直观展示扣零位后的真实数值 (如 -327.3-(-5.0)=-322.3)"""
+        if peak_val is None:
+            return None
+        p = float(peak_val)
+        z = float(zero_val) if zero_val is not None else 0.0
+        net = p - z
+        if z < 0:
+            return f"{p:.1f}-({z:.1f})={net:.1f}"
+        return f"{p:.1f}-{z:.1f}={net:.1f}"
+
     def _build_c2_processor(self, zero_p: float = 35.0, zero_n: float = -35.0) -> CentrifugeProcessor:
         """
         修改16-第1项: 构建二次烧录专用的 160g 单台阶处理器 (expected_step_counts=(1,))，
@@ -3032,10 +3072,11 @@ class CentrifugeGUI:
                     single_rows.append(row_common)
                     integration_rows.append(row_common)
 
+                    matrix_display = self._format_step_minus_zero(peak_m, mean_0)
                     matrix_slots[s] = {
                         "is_valid": is_pass,
                         "device_code_11": dev_code,
-                        "mean_acceleration": peak_m,
+                        "mean_acceleration": matrix_display if matrix_display is not None else peak_m,
                         "status_msg": "正常" if is_pass else ("超限" if has_step else "无台阶"),
                     }
 
@@ -3045,6 +3086,24 @@ class CentrifugeGUI:
                 )
                 self.consolidator._write_csv(single_csv, single_rows)
                 self.c2_mode_a["integration_rows"] = integration_rows
+
+                # 二次 Pass/Fail 独立按芯片编号去重计数 (存入 Centrifuge2/Data_Consolidation/Chip_Yield_Master.csv)
+                c2_yield_updates = [
+                    {
+                        "chip_code": r["芯片编号_HEX"],
+                        "status": "Pass" if r["检验结论"] == "Passed" else "Fail",
+                        "reason": r.get("异常原因", "-"),
+                    }
+                    for r in single_rows
+                    if r.get("芯片编号_HEX") and not str(r.get("芯片编号_HEX")).startswith("CH_")
+                ]
+                if c2_yield_updates:
+                    self.consolidator.upsert_chip_yield_records(
+                        c2_yield_updates,
+                        date_str=date_str,
+                        lot_id=f"{lot_id}_{axis}",
+                        centrifuge_id="Centrifuge2",
+                    )
 
                 pass_cnt = sum(1 for r in single_rows if r["检验结论"] == "Passed")
                 total_cnt = len(single_rows)
@@ -3348,10 +3407,15 @@ class CentrifugeGUI:
                         "异常原因": fault_diag,
                         "归档时间": now_str,
                     })
+                    disp_peak = ax1_m if ax1_m is not None else ax2_m
+                    disp_zero = ax1_z if ax1_m is not None else ax2_z
+                    if disp_zero is None:
+                        disp_zero = zb
+                    disp_formula = self._format_step_minus_zero(disp_peak, disp_zero)
                     matrix_slots[s] = {
                         "is_valid": is_pass,
                         "device_code_11": dev_code,
-                        "mean_acceleration": ax1_m if ax1_m is not None else ax2_m,
+                        "mean_acceleration": disp_formula if disp_formula is not None else disp_peak,
                         "status_msg": "正常" if is_pass else "异常",
                     }
 
@@ -3361,6 +3425,24 @@ class CentrifugeGUI:
                 )
                 self.consolidator._write_csv(p3_file, proc3_rows)
                 self.c2_mode_a["integration_rows"] = integration_rows
+
+                # 二次双轴验证结果独立写入 Centrifuge2 Pass/Fail 总表 (按芯片编号去重)
+                c2_dual_yield_updates = [
+                    {
+                        "chip_code": r["芯片编号_HEX"],
+                        "status": "Pass" if r["状态"] == "Passed" else "Fail",
+                        "reason": r.get("异常原因", "-"),
+                    }
+                    for r in proc3_rows
+                    if r.get("芯片编号_HEX") and not str(r.get("芯片编号_HEX")).startswith("CH_")
+                ]
+                if c2_dual_yield_updates:
+                    self.consolidator.upsert_chip_yield_records(
+                        c2_dual_yield_updates,
+                        date_str=date_str,
+                        lot_id=lot_id,
+                        centrifuge_id="Centrifuge2",
+                    )
 
                 self.log(f" -> 已产出 Centrifuge2 双轴 ProcessedData3: {os.path.abspath(p3_file)}")
                 self.log(f" -> [双轴合流过程文件]:\n - 合并原始码值CSV: {os.path.abspath(dual_artifacts['merged_raw_csv'])}\n - 合并稳态阶梯CSV: {os.path.abspath(dual_artifacts['merged_staircase_csv'])}\n - 过程图谱目录 ({len(dual_artifacts['plot_files'])}张): {os.path.abspath(dual_artifacts['merged_plot_dir'])}")
@@ -3399,7 +3481,8 @@ class CentrifugeGUI:
                 elif sdata.get("status_msg") == "空载通道 (无器件)":
                     self.c2_channel_matrix.set_channel_status(b_id, s_id, "missing", dev_code=dev_c, val="空载")
                 else:
-                    self.c2_channel_matrix.set_channel_status(b_id, s_id, "fail", dev_code=dev_c, val="异常")
+                    fail_disp = acc_v if acc_v is not None else "异常"
+                    self.c2_channel_matrix.set_channel_status(b_id, s_id, "fail", dev_code=dev_c, val=fail_disp)
 
         self.refresh_top_yield()
 
@@ -3585,6 +3668,10 @@ class CentrifugeGUI:
         except Exception:
             zero_p, zero_n, target_160g, tol_160g = 35.0, -35.0, 320.0, 5.0
 
+        date_str = self.date_var.get().strip()
+        lot_raw = self.lot_var.get().strip() or "1"
+        lot_id = f"LOT{lot_raw}" if not lot_raw.upper().startswith("LOT") else lot_raw
+
         self.step_c2_rw_3_ind.set_state("running", self._t("step_running"))
         self.status_var.set("Centrifuge2 补测数据缝合中 (自动识别极性)...")
         self.progress_var.set(30)
@@ -3601,6 +3688,7 @@ class CentrifugeGUI:
                 whitelist_set = set(self.c2_mode_b.get("whitelist_devices") or [])
                 resolved_codes = []
                 resolved_details = []
+                c2_rw_yield_updates = []
 
                 for s_idx, item in parsed["slots"].items():
                     raw_code = item.get("芯片器件码") or item.get("device_code_11") or ""
@@ -3615,13 +3703,21 @@ class CentrifugeGUI:
                     m_rw = a_info.get("peak_mean")
                     mean_0 = a_info.get("plateau_res", {}).get("mean_0")
                     if m_rw is None:
+                        c2_rw_yield_updates.append({"chip_code": code, "status": "Fail", "reason": "二次复测无台阶"})
                         continue
                     net_160g = abs(float(m_rw) - float(mean_0 or 0.0))
                     if abs(net_160g - target_160g) > tol_160g:
                         self.log(f"[Centrifuge 2 复测超限] 芯片 {code}: 扣零位幅值={net_160g:.2f} 不在 {target_160g:g}±{tol_160g:g} LSB")
+                        c2_rw_yield_updates.append({
+                            "chip_code": code,
+                            "status": "Fail",
+                            "reason": f"二次复测超限({net_160g:.2f}不在{target_160g:g}±{tol_160g:g}LSB)",
+                        })
                         continue
 
+                    formula_str = self._format_step_minus_zero(float(m_rw), mean_0)
                     resolved_codes.append(code)
+                    c2_rw_yield_updates.append({"chip_code": code, "status": "Pass", "reason": "-"})
                     resolved_details.append({
                         "工位": s_idx,
                         "供电板编号": b_id,
@@ -3629,7 +3725,7 @@ class CentrifugeGUI:
                         "工装类别": fixture,
                         "芯片编号_HEX": code,
                         "完整32位Hex_UID": item.get("uid_32", "-"),
-                        "实测读数_LSB": f"{float(m_rw):.2f}",
+                        "实测读数_LSB": formula_str or f"{float(m_rw):.2f}",
                         "160g扣零位幅值_LSB": f"{net_160g:.2f}",
                         "目标阈值_LSB": f"{target_160g:g}±{tol_160g:g}",
                         "验证结论": "Passed",
@@ -3643,6 +3739,13 @@ class CentrifugeGUI:
                     resolved_device_codes=resolved_codes,
                     resolved_details=resolved_details
                 )
+                if c2_rw_yield_updates:
+                    self.consolidator.upsert_chip_yield_records(
+                        c2_rw_yield_updates,
+                        date_str=date_str,
+                        lot_id=f"{lot_id}_Rework",
+                        centrifuge_id="Centrifuge2",
+                    )
 
                 self.log(f"[Centrifuge 2 补测完成] 成功修复并闭环 {len(resolved_codes)} 颗器件！")
                 self.dispatch_to_main(self._c2_on_rework_done, len(resolved_codes), resolved_details)
